@@ -1,0 +1,516 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>mcproute v2 — Control Center</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --surface: #121722;
+      --surface-2: #182030;
+      --border: #243047;
+      --text: #e6edf7;
+      --muted: #8b9bb8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --violet: #a78bfa;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, system-ui, sans-serif;
+    }
+    [data-theme="light"] {
+      --bg: #f4f6fb;
+      --surface: #ffffff;
+      --surface-2: #eef2f9;
+      --border: #d5dfee;
+      --text: #0f172a;
+      --muted: #52627d;
+      --accent: #0284c7;
+      --green: #16a34a;
+      --amber: #d97706;
+      --red: #dc2626;
+      --violet: #7c3aed;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      backdrop-filter: blur(12px);
+      background: color-mix(in srgb, var(--bg) 84%, transparent);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand-dot {
+      width: 10px; height: 10px; border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 12px var(--green);
+    }
+    .brand h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.02em; }
+    .brand span { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+    .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    button, select, input {
+      font-family: inherit;
+      font-size: 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      padding: 6px 12px;
+    }
+    button { cursor: pointer; font-weight: 500; transition: border-color .15s, background .15s; }
+    button:hover { border-color: var(--accent); background: var(--surface-2); }
+    button.primary { background: var(--accent); color: #04121d; border-color: transparent; font-weight: 600; }
+    button.danger { border-color: color-mix(in srgb, var(--red) 45%, var(--border)); color: var(--red); }
+    button.ok { border-color: color-mix(in srgb, var(--green) 45%, var(--border)); color: var(--green); }
+    main { max-width: 1360px; margin: 0 auto; padding: 20px 24px 60px; display: grid; gap: 18px; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 12px; }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+    }
+    .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+    .kpi-val { font-size: 24px; font-weight: 700; font-family: var(--mono); margin-top: 4px; }
+    .kpi-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .panel-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      margin-bottom: 12px; flex-wrap: wrap;
+    }
+    .panel-title { font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+    .approval-banner {
+      background: color-mix(in srgb, var(--amber) 14%, var(--surface));
+      border: 1px solid var(--amber);
+      border-radius: 12px;
+      padding: 14px 16px;
+      display: none;
+      gap: 10px;
+      flex-direction: column;
+    }
+    .approval-banner.active { display: flex; }
+    .approval-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+      flex-wrap: wrap;
+    }
+    .server-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 12px; }
+    .server-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .server-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .server-id { font-family: var(--mono); font-size: 13px; font-weight: 700; word-break: break-all; }
+    .badge {
+      font-family: var(--mono); font-size: 10px; font-weight: 600;
+      padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    .st-running { color: var(--green); border-color: color-mix(in srgb, var(--green) 50%, transparent); background: color-mix(in srgb, var(--green) 12%, transparent); }
+    .st-sleeping { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+    .st-disabled { color: var(--muted); opacity: .75; }
+    .st-circuit_open { color: var(--red); border-color: color-mix(in srgb, var(--red) 55%, transparent); background: color-mix(in srgb, var(--red) 14%, transparent); }
+    .meta-row { display: flex; flex-wrap: wrap; gap: 8px; font-size: 11px; color: var(--muted); font-family: var(--mono); }
+    .desc { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+    .card-btns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: auto; }
+    .card-btns button { padding: 4px 8px; font-size: 11px; }
+    .two-col { display: grid; grid-template-columns: 1.15fr 1fr; gap: 16px; }
+    @media (max-width: 960px) { .two-col { grid-template-columns: 1fr; } }
+    .search-row { display: flex; gap: 8px; margin-bottom: 10px; }
+    .search-row input { flex: 1; }
+    .list { display: flex; flex-direction: column; gap: 6px; max-height: 360px; overflow: auto; }
+    .row {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
+      padding: 8px 10px; font-size: 12px;
+      display: flex; justify-content: space-between; align-items: flex-start; gap: 10px;
+    }
+    .mono { font-family: var(--mono); }
+    .muted { color: var(--muted); }
+    .small { font-size: 11px; }
+    pre.stderr-box {
+      margin: 0; padding: 10px; background: var(--bg); border: 1px solid var(--border);
+      border-radius: 8px; font-family: var(--mono); font-size: 11px; max-height: 220px; overflow: auto; white-space: pre-wrap;
+    }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-family: var(--mono); font-size: 11px; padding: 4px 9px;
+      border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border);
+    }
+    .toast {
+      position: fixed; bottom: 20px; right: 20px; z-index: 40;
+      background: var(--surface-2); border: 1px solid var(--accent);
+      padding: 9px 14px; border-radius: 10px; font-size: 12px;
+      display: none; box-shadow: 0 8px 30px rgba(0,0,0,.35);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-dot" id="sseDot" title="SSE Stream"></div>
+      <div>
+        <h1>mcproute Control Center</h1>
+        <span id="headerMeta">v2.0 · connecting...</span>
+      </div>
+    </div>
+    <div class="actions">
+      <select id="profileSelect" title="Active Work Profile"></select>
+      <button id="btnSync">Sync Sources</button>
+      <button id="btnProbe">Probe 0-Tool</button>
+      <button id="btnSleepAll" class="danger">Sleep All</button>
+      <button id="btnTheme">Theme</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="approval-banner" id="approvalBanner">
+      <div class="panel-title" style="color: var(--amber);">Pending Interactive Approvals</div>
+      <div id="approvalList" class="list"></div>
+    </section>
+
+    <section class="kpi-grid" id="kpiGrid"></section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <div class="panel-title">Live Backend MCP Topology</div>
+        <div class="chips" id="pinnedBar"></div>
+      </div>
+      <div class="server-grid" id="serverGrid"></div>
+    </section>
+
+    <section class="two-col">
+      <div class="panel">
+        <div class="panel-head">
+          <div class="panel-title">Unified Search Playground (Tools + Skills)</div>
+        </div>
+        <div class="search-row">
+          <input id="searchInput" type="text" placeholder="Search EN/VI (e.g. 'chụp ảnh', 'bigquery', 'electron asar')..." />
+          <button id="btnSearch" class="primary">Search</button>
+        </div>
+        <div id="searchResults" class="list"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div class="panel-title">Live Redacted Audit Stream</div>
+          <span class="small muted mono" id="auditCount">0 events</span>
+        </div>
+        <div id="auditList" class="list"></div>
+      </div>
+    </section>
+
+    <section class="panel" id="stderrPanel" style="display:none;">
+      <div class="panel-head">
+        <div class="panel-title" id="stderrTitle">Backend Stderr Inspector</div>
+        <button id="btnCloseStderr">Close</button>
+      </div>
+      <pre class="stderr-box" id="stderrBody"></pre>
+    </section>
+  </main>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    function esc(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function toast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(toast._t);
+      toast._t = setTimeout(() => { el.style.display = "none"; }, 2800);
+    }
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, {
+        ...opts,
+        headers: { "content-type": "application/json", ...(opts.headers || {}) },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+
+    let state = null;
+
+    function renderKpis(data) {
+      const info = data.serversInfo;
+      const usage = data.metrics.usage;
+      const running = info.servers.filter((s) => s.state === "running").length;
+      const sleeping = info.servers.filter((s) => s.state === "sleeping").length;
+      const hitRate = usage.totalCalls > 0 ? Math.round((usage.totalCacheHits / usage.totalCalls) * 100) : 0;
+
+      const cards = [
+        { label: "Tokens Saved / Turn", val: `${info.tokenSavings.savedTokensPerTurn.toLocaleString()}`, sub: `${info.tokenSavings.savedPercent}% reduction vs direct mount` },
+        { label: "Managed Tools", val: info.totalCachedToolsManaged.toLocaleString(), sub: `Behind ${info.metaToolsExposed} exposed tools` },
+        { label: "Backend Pool", val: `${running} / ${info.totalServers}`, sub: `${running} running · ${sleeping} sleeping` },
+        { label: "Indexed Skills", val: String(data.skillsCount), sub: "Auto mtime-watched SKILL.md" },
+        { label: "Session Calls", val: String(usage.totalCalls), sub: `${hitRate}% memo hit · ${usage.totalSpills} firewall spills` },
+        { label: "Guardrails Blocked", val: String(usage.totalDenied + usage.totalApprovalDenied), sub: `${usage.totalValidationErrors} 0ms arg errors` },
+      ];
+
+      document.getElementById("kpiGrid").innerHTML = cards.map((c) => `
+        <div class="kpi">
+          <div class="kpi-label">${esc(c.label)}</div>
+          <div class="kpi-val">${esc(c.val)}</div>
+          <div class="kpi-sub">${esc(c.sub)}</div>
+        </div>
+      `).join("");
+    }
+
+    function renderApprovals(list) {
+      const banner = document.getElementById("approvalBanner");
+      const box = document.getElementById("approvalList");
+      if (!list || list.length === 0) {
+        banner.classList.remove("active");
+        box.innerHTML = "";
+        return;
+      }
+      banner.classList.add("active");
+      box.innerHTML = list.map((a) => `
+        <div class="approval-item">
+          <div>
+            <div class="mono"><strong>${esc(a.server)}/${esc(a.tool)}</strong></div>
+            <div class="small muted">${esc(a.reason)}</div>
+            <div class="small mono muted">${esc(JSON.stringify(a.args || {}))}</div>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <button class="ok" data-approve="${esc(a.id)}">Approve</button>
+            <button class="danger" data-deny="${esc(a.id)}">Deny</button>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    function renderServers(data) {
+      const info = data.serversInfo;
+      const pinnedBar = document.getElementById("pinnedBar");
+      pinnedBar.innerHTML = (info.pinnedTools || []).map((p) => `
+        <span class="chip">
+          pin: ${esc(p.server)}/${esc(p.tool)}
+          <button style="padding:1px 6px;font-size:10px;" data-unpin-s="${esc(p.server)}" data-unpin-t="${esc(p.tool)}">x</button>
+        </span>
+      `).join("");
+
+      const grid = document.getElementById("serverGrid");
+      grid.innerHTML = info.servers.map((s) => {
+        const mem = s.processMetrics?.rssMb ? ` · ${s.processMetrics.rssMb}MB` : "";
+        const idle = s.idleRemainingSec !== null ? ` · sleep in ${s.idleRemainingSec}s` : "";
+        const roBadge = s.effectiveReadOnly ? `<span class="badge" style="color:var(--violet);">readOnly</span>` : "";
+        return `
+          <div class="server-card">
+            <div class="server-top">
+              <span class="server-id">${esc(s.id)}</span>
+              <div style="display:flex;gap:5px;align-items:center;">
+                ${roBadge}
+                <span class="badge st-${esc(s.state)}">${esc(s.state)}</span>
+              </div>
+            </div>
+            <div class="desc">${esc(s.description || "(no description)")}</div>
+            <div class="meta-row">
+              <span>${esc(s.transport)}</span>
+              <span>${esc(s.cachedToolCount)} tools</span>
+              <span>${esc(s.sessionCalls)} calls</span>
+              ${s.pid ? `<span>pid:${esc(s.pid)}${esc(mem)}${esc(idle)}</span>` : ""}
+            </div>
+            <div class="card-btns">
+              ${s.state === "running"
+                ? `<button data-srv="${esc(s.id)}" data-act="sleep">Sleep</button>`
+                : s.enabled ? `<button data-srv="${esc(s.id)}" data-act="wake">Wake</button>` : ""}
+              ${s.enabled && s.cachedToolCount === 0 ? `<button data-srv="${esc(s.id)}" data-act="probe">Probe</button>` : ""}
+              <button data-srv="${esc(s.id)}" data-act="toggle_readonly">${s.policy.readOnly ? "Unlock RW" : "Set RO"}</button>
+              <button data-srv="${esc(s.id)}" data-act="toggle_enabled">${s.enabled ? "Disable" : "Enable"}</button>
+              <button data-stderr="${esc(s.id)}">Stderr</button>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function renderAudit(events) {
+      document.getElementById("auditCount").textContent = `${events.length} recent events`;
+      const list = document.getElementById("auditList");
+      list.innerHTML = [...events].reverse().slice(0, 60).map((e) => `
+        <div class="row">
+          <div>
+            <div class="mono"><strong>${esc(e.event)}</strong> ${e.server ? `<span class="muted">${esc(e.server)}${e.tool ? "/" + esc(e.tool) : ""}</span>` : ""}</div>
+            ${e.reason || e.error ? `<div class="small" style="color:var(--amber);">${esc(e.reason || e.error)}</div>` : ""}
+          </div>
+          <div class="small mono muted" style="white-space:nowrap;">${e.durationMs !== undefined ? `${esc(e.durationMs)}ms · ` : ""}${esc((e.ts || "").slice(11, 19))}</div>
+        </div>
+      `).join("");
+    }
+
+    function renderProfiles(profilesInfo) {
+      const sel = document.getElementById("profileSelect");
+      sel.innerHTML = profilesInfo.profiles.map((p) =>
+        `<option value="${esc(p.name)}" ${p.active ? "selected" : ""}>Profile: ${esc(p.name)}${p.readOnlyAll ? " (RO)" : ""}</option>`
+      ).join("");
+    }
+
+    async function refresh() {
+      try {
+        state = await api("/api/overview");
+        document.getElementById("headerMeta").textContent =
+          `v2.0 · profile=${state.serversInfo.activeProfile} · ${state.serversInfo.totalCachedToolsManaged} tools · ${state.skillsCount} skills`;
+        renderKpis(state);
+        renderApprovals(state.pendingApprovals);
+        renderServers(state);
+        renderAudit(state.recentAudit);
+        renderProfiles(state.profiles);
+      } catch (err) {
+        toast(`Refresh failed: ${err.message}`);
+      }
+    }
+
+    async function runSearch() {
+      const q = document.getElementById("searchInput").value.trim();
+      const box = document.getElementById("searchResults");
+      try {
+        const res = await api(`/api/search?q=${encodeURIComponent(q)}&includeSkills=1`);
+        const toolRows = (res.matches || []).map((m) => `
+          <div class="row">
+            <div>
+              <div class="mono"><strong>${esc(m.server)}</strong>${m.tool ? `/${esc(m.tool)}` : " <em>(unprobed)</em>"}</div>
+              <div class="small muted">${esc(m.summary || m.hint || "")}</div>
+            </div>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <span class="badge">${esc(m.score)}</span>
+              ${m.tool ? `<button style="padding:2px 7px;font-size:10px;" data-pin-s="${esc(m.server)}" data-pin-t="${esc(m.tool)}">Pin</button>` : ""}
+            </div>
+          </div>
+        `);
+        const skillRows = (res.relatedSkills || []).map((sk) => `
+          <div class="row">
+            <div>
+              <div class="mono"><span class="badge" style="color:var(--violet);">SKILL</span> ${esc(sk.name)}</div>
+              <div class="small muted">${esc(sk.summary || "")}</div>
+            </div>
+            <span class="small mono muted">${esc(sk.source)}</span>
+          </div>
+        `);
+        box.innerHTML = [...toolRows, ...skillRows].join("") || `<div class="small muted">No matches found.</div>`;
+      } catch (err) {
+        toast(`Search error: ${err.message}`);
+      }
+    }
+
+    document.addEventListener("click", async (ev) => {
+      const t = ev.target;
+      if (!(t instanceof HTMLElement)) return;
+      try {
+        if (t.dataset.srv && t.dataset.act) {
+          toast(`Running ${t.dataset.act} on ${t.dataset.srv}...`);
+          await api(`/api/servers/${encodeURIComponent(t.dataset.srv)}/action`, {
+            method: "POST",
+            body: JSON.stringify({ action: t.dataset.act }),
+          });
+          await refresh();
+        } else if (t.dataset.stderr) {
+          const r = await api(`/api/servers/${encodeURIComponent(t.dataset.stderr)}/stderr`);
+          document.getElementById("stderrTitle").textContent = `Stderr Tail — ${t.dataset.stderr}`;
+          document.getElementById("stderrBody").textContent = (r.lines || []).join("\n") || "(no stderr output)";
+          document.getElementById("stderrPanel").style.display = "block";
+        } else if (t.dataset.approve) {
+          await api(`/api/approvals/${encodeURIComponent(t.dataset.approve)}`, { method: "POST", body: JSON.stringify({ approved: true }) });
+          toast("Approved!");
+          await refresh();
+        } else if (t.dataset.deny) {
+          await api(`/api/approvals/${encodeURIComponent(t.dataset.deny)}`, { method: "POST", body: JSON.stringify({ approved: false }) });
+          toast("Denied.");
+          await refresh();
+        } else if (t.dataset.pinS && t.dataset.pinT) {
+          await api("/api/pins", { method: "POST", body: JSON.stringify({ action: "pin", server: t.dataset.pinS, tool: t.dataset.pinT }) });
+          toast(`Pinned ${t.dataset.pinS}/${t.dataset.pinT}`);
+          await refresh();
+        } else if (t.dataset.unpinS && t.dataset.unpinT) {
+          await api("/api/pins", { method: "POST", body: JSON.stringify({ action: "unpin", server: t.dataset.unpinS, tool: t.dataset.unpinT }) });
+          toast(`Unpinned ${t.dataset.unpinS}/${t.dataset.unpinT}`);
+          await refresh();
+        }
+      } catch (err) {
+        toast(`Action failed: ${err.message}`);
+      }
+    });
+
+    document.getElementById("profileSelect").addEventListener("change", async (e) => {
+      try {
+        await api(`/api/profiles/${encodeURIComponent(e.target.value)}`, { method: "POST", body: JSON.stringify({ prewarm: false }) });
+        toast(`Switched profile to ${e.target.value}`);
+        await refresh();
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+    document.getElementById("btnSync").addEventListener("click", async () => {
+      const r = await api("/api/sync", { method: "POST", body: "{}" });
+      toast(`Synced: +${(r.added || []).length} servers`);
+      await refresh();
+    });
+    document.getElementById("btnProbe").addEventListener("click", async () => {
+      toast("Probing 0-tool servers...");
+      const r = await api("/api/probe-missing", { method: "POST", body: "{}" });
+      toast(`Probed ${(r.probed || []).length} servers (${(r.failed || []).length} failed)`);
+      await refresh();
+    });
+    document.getElementById("btnSleepAll").addEventListener("click", async () => {
+      await api("/api/sleep-all", { method: "POST", body: "{}" });
+      toast("All running servers put to sleep.");
+      await refresh();
+    });
+    document.getElementById("btnTheme").addEventListener("click", () => {
+      const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+      document.documentElement.dataset.theme = next;
+    });
+    document.getElementById("btnCloseStderr").addEventListener("click", () => {
+      document.getElementById("stderrPanel").style.display = "none";
+    });
+    document.getElementById("btnSearch").addEventListener("click", runSearch);
+    document.getElementById("searchInput").addEventListener("keydown", (e) => { if (e.key === "Enter") runSearch(); });
+
+    // Live SSE event stream
+    const es = new EventSource("/api/events");
+    es.addEventListener("connected", () => { document.getElementById("sseDot").style.background = "var(--green)"; });
+    es.addEventListener("server_state", () => refresh());
+    es.addEventListener("approval", () => refresh());
+    es.addEventListener("pins", () => refresh());
+    es.addEventListener("audit", () => refresh());
+    es.onerror = () => { document.getElementById("sseDot").style.background = "var(--amber)"; };
+
+    refresh();
+  </script>
+</body>
+</html>
