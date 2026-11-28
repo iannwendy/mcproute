@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -131,8 +132,8 @@ export class SemanticIndex {
       for (const [k, v] of this._ollamaVectors.entries()) {
         vectors[k] = { hash: v.hash, vec: Array.from(v.vec) };
       }
-      const tmp = `${this.cachePath}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ model: this.ollamaModel, vectors }), { mode: 0o600 });
+      const tmp = `${this.cachePath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ model: this.ollamaModel, vectors }), { mode: 0o600, flag: "wx" });
       fs.renameSync(tmp, this.cachePath);
     } catch {
       // Best-effort persistence

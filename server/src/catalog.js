@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { SemanticIndex, rrfFuse } from "./semantic.js";
@@ -419,8 +420,8 @@ export class ToolCatalog {
           tools: [...entry.tools.values()],
         };
       }
-      const tmp = `${this.cachePath}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 });
+      const tmp = `${this.cachePath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600, flag: "wx" });
       fs.renameSync(tmp, this.cachePath);
     } catch {
       // Best-effort persistence

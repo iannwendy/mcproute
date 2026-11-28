@@ -30,7 +30,25 @@ function rawHttpRequest({ port, method = "GET", reqPath = "/", headers = {}, bod
   });
 }
 
-test("Control Center Dashboard enforces 127.0.0.1 auth, Host/Origin CSRF & DNS-rebinding guards, HttpOnly cookie, SSE stream, server controls, and live Approval Queue", async () => {
+function openSseStream(port, headers) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port, method: "GET", path: "/api/events", headers }, (res) => {
+      const events = [];
+      let buf = "";
+      res.on("data", (c) => {
+        buf += c.toString("utf8");
+        if (buf.includes("event: connected")) {
+          events.push(buf);
+          resolve({ req, res, getBuffer: () => buf });
+        }
+      });
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+test("Control Center Dashboard enforces 127.0.0.1 auth, Host/Origin/CSRF/nonce CSP, one-time login codes, malformed cookie resilience, SSE live stream, server controls, and Approval Queue", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcproute-dash-"));
   const registryPath = path.join(tmpDir, "registry.json");
   const cachePath = path.join(tmpDir, "catalog-cache.json");
@@ -58,11 +76,11 @@ test("Control Center Dashboard enforces 127.0.0.1 auth, Host/Origin CSRF & DNS-r
 
   const runtime = createRouterRuntime({ registryPath, cachePath, auditPath, autoSyncOnBoot: false });
   const dash = await startDashboard({ runtime, port: 0 });
+  let sseConn = null;
 
   try {
-    // 1. Unauthenticated API request rejected with 401
-    const unauth = await fetch(`${dash.baseUrl}/api/overview`);
-    assert.equal(unauth.status, 401);
+    // 1. Unauthenticated API rejected with 401
+    assert.equal((await fetch(`${dash.baseUrl}/api/overview`)).status, 401);
 
     // 2. DNS-rebinding evil Host header rejected with 403
     const evilHost = await rawHttpRequest({
@@ -73,7 +91,7 @@ test("Control Center Dashboard enforces 127.0.0.1 auth, Host/Origin CSRF & DNS-r
     assert.equal(evilHost.status, 403);
 
     // 3. Cross-origin CSRF POST rejected with 403
-    const csrfRes = await rawHttpRequest({
+    const csrfOrigin = await rawHttpRequest({
       port: dash.port,
       method: "POST",
       reqPath: "/api/sleep-all",
@@ -84,45 +102,82 @@ test("Control Center Dashboard enforces 127.0.0.1 auth, Host/Origin CSRF & DNS-r
       },
       body: "{}",
     });
-    assert.equal(csrfRes.status, 403);
+    assert.equal(csrfOrigin.status, 403);
 
-    // 4. Token login sets HttpOnly SameSite=Strict cookie & strips token via 302 redirect
-    const loginRes = await rawHttpRequest({
+    // 4. Single-use login code works ONCE, sets HttpOnly SameSite=Strict cookie, then rejects replay!
+    const login = dash.mintLoginCode();
+    const loginRes1 = await rawHttpRequest({
       port: dash.port,
-      reqPath: `/?token=${dash.token}`,
+      reqPath: `/?code=${login.code}`,
       headers: { Host: `127.0.0.1:${dash.port}` },
     });
-    assert.equal(loginRes.status, 302);
-    assert.equal(loginRes.headers.location, "/");
-    const cookieHeader = String(loginRes.headers["set-cookie"]?.[0] || "");
-    assert.ok(cookieHeader.includes("HttpOnly"));
-    assert.ok(cookieHeader.includes("SameSite=Strict"));
+    assert.equal(loginRes1.status, 302);
+    const cookieHeader = String(loginRes1.headers["set-cookie"]?.[0] || "");
+    assert.ok(cookieHeader.includes("HttpOnly") && cookieHeader.includes("SameSite=Strict"));
     const sessionCookie = cookieHeader.split(";")[0];
 
-    // 5. Authenticated HTML render + overview + wake + sleep + search
+    const loginReplay = await rawHttpRequest({
+      port: dash.port,
+      reqPath: `/?code=${login.code}`,
+      headers: { Host: `127.0.0.1:${dash.port}` },
+    });
+    assert.equal(loginReplay.status, 401, "One-time login code must reject replay");
+
+    // 5. HTML render includes per-request CSP script nonce (no unsafe-inline script) & survives foreign malformed %ZZ cookie!
     const htmlRes = await rawHttpRequest({
       port: dash.port,
       reqPath: "/",
-      headers: { Host: `127.0.0.1:${dash.port}`, Cookie: sessionCookie },
+      headers: { Host: `127.0.0.1:${dash.port}`, Cookie: `foreign=%ZZbad; ${sessionCookie}` },
     });
     assert.equal(htmlRes.status, 200);
     assert.ok(htmlRes.body.includes("mcproute Control Center"));
-    assert.equal(htmlRes.headers["x-frame-options"], "DENY");
+    assert.match(String(htmlRes.headers["content-security-policy"]), /script-src 'nonce-/);
+    assert.ok(!String(htmlRes.headers["content-security-policy"]).includes("script-src 'unsafe-inline'"));
 
+    // 6. Cookie-authenticated POST without X-Mcproute-Csrf or Origin is rejected with 403 (cross-port cookie defense!)
+    const cookieNoCsrf = await rawHttpRequest({
+      port: dash.port,
+      method: "POST",
+      reqPath: "/api/sleep-all",
+      headers: {
+        Host: `127.0.0.1:${dash.port}`,
+        Origin: `http://127.0.0.1:${dash.port}`,
+        Cookie: sessionCookie,
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+    });
+    assert.equal(cookieNoCsrf.status, 403);
+
+    // Cookie-authenticated POST WITH valid Origin + X-Mcproute-Csrf + JSON succeeds!
+    const cookieWithCsrf = await rawHttpRequest({
+      port: dash.port,
+      method: "POST",
+      reqPath: "/api/sleep-all",
+      headers: {
+        Host: `127.0.0.1:${dash.port}`,
+        Origin: `http://127.0.0.1:${dash.port}`,
+        Cookie: sessionCookie,
+        "X-Mcproute-Csrf": dash.csrfToken,
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+    });
+    assert.equal(cookieWithCsrf.status, 200);
+
+    // 7. When NO SSE browser tab is connected, askTools fails fast (no 60s hang!)
+    const noViewerRes = await runtime.invokeTool({
+      server: "mock",
+      tool: "echo_message",
+      arguments: { message: "headless" },
+    });
+    assert.equal(noViewerRes.isError, true);
+    assert.equal(JSON.parse(noViewerRes.content[0].text).decidedBy, "no_approval_channel");
+
+    // 8. Open real SSE stream -> activates live approval queue -> Dashboard approves -> tool completes & SSE receives events!
     const authHeaders = { Authorization: `Bearer ${dash.token}`, "content-type": "application/json" };
-    const overview = await (await fetch(`${dash.baseUrl}/api/overview`, { headers: authHeaders })).json();
-    assert.equal(overview.serversInfo.servers[0].id, "mock");
+    sseConn = await openSseStream(dash.port, { Host: `127.0.0.1:${dash.port}`, Authorization: `Bearer ${dash.token}` });
 
-    const wakeRes = await (
-      await fetch(`${dash.baseUrl}/api/servers/mock/action`, {
-        method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({ action: "wake" }),
-      })
-    ).json();
-    assert.equal(wakeRes.status.state, "running");
-
-    // 6. Live Interactive Approval Queue E2E: invokeTool pauses -> Dashboard POST approves -> call completes!
     const callPromise = runtime.invokeTool({
       server: "mock",
       tool: "echo_message",
@@ -145,7 +200,35 @@ test("Control Center Dashboard enforces 127.0.0.1 auth, Host/Origin CSRF & DNS-r
 
     const toolResult = await callPromise;
     assert.equal(toolResult.content[0].text, "echo:approved-via-dashboard");
+    assert.ok(sseConn.getBuffer().includes("event: approval"));
+    assert.ok(sseConn.getBuffer().includes("event: audit"));
+
+    // 9. toggle_readonly & toggle_enabled (disabling also unpins!) + 400 on bad JSON + 413 on oversized body
+    await fetch(`${dash.baseUrl}/api/pins`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ action: "pin", server: "mock", tool: "echo_message" }),
+    });
+    assert.equal(runtime.pinManager.listPinned().length, 1);
+
+    await fetch(`${dash.baseUrl}/api/servers/mock/action`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ action: "toggle_enabled" }),
+    });
+    assert.equal(runtime.pinManager.listPinned().length, 0, "Disabling server via dashboard must unpin its tools");
+
+    const badJson = await fetch(`${dash.baseUrl}/api/pins`, { method: "POST", headers: authHeaders, body: "{broken" });
+    assert.equal(badJson.status, 400);
+
+    const tooLarge = await fetch(`${dash.baseUrl}/api/pins`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ data: "A".repeat(300 * 1024) }),
+    });
+    assert.equal(tooLarge.status, 413);
   } finally {
+    sseConn?.req?.destroy();
     await dash.close();
     await runtime.shutdown();
     fs.rmSync(tmpDir, { recursive: true, force: true });

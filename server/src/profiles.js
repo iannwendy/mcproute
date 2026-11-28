@@ -153,13 +153,41 @@ export class ProfileManager {
     return { name, config: all[name] };
   }
 
+  /**
+   * Structural downgrade detection: returns true whenever switching from current profile
+   * to targetName would relax ANY guardrail (readOnlyAll, disabled server, readOnly,
+   * denyTools, askTools, argumentRules, or allowTools restriction) on any registered server.
+   */
   isDowngrade(targetName) {
     const all = this.getAllProfiles();
     if (!Object.prototype.hasOwnProperty.call(all, targetName)) return false;
-    const current = this.getActiveProfile().config;
-    const target = all[targetName];
-    if (current?.readOnlyAll && !target?.readOnlyAll) return true;
-    return profileStrictnessScore(target) < profileStrictnessScore(current);
+    const { name: curName, config: curCfg } = this.getActiveProfile();
+    if (curName === targetName) return false;
+    const targetCfg = all[targetName];
+    if (curCfg?.readOnlyAll && !targetCfg?.readOnlyAll) return true;
+
+    const data = this.registryStore.getData();
+    for (const rawSrv of Object.values(data.servers || {})) {
+      const before = this._resolveWithProfile(rawSrv, curCfg);
+      const after = this._resolveWithProfile(rawSrv, targetCfg);
+      if (!before.enabled && after.enabled) return true;
+      if (before.policy.readOnly && !after.policy.readOnly) return true;
+      if (before.policy.readOnlySqlGuard && !after.policy.readOnlySqlGuard) return true;
+      for (const pat of before.policy.denyTools || []) {
+        if (!(after.policy.denyTools || []).includes(pat)) return true;
+      }
+      for (const pat of before.policy.askTools || []) {
+        if (!(after.policy.askTools || []).includes(pat)) return true;
+      }
+      if ((before.policy.argumentRules || []).length > (after.policy.argumentRules || []).length) return true;
+      if ((before.policy.profileAllowToolsSets || []).length > (after.policy.profileAllowToolsSets || []).length) return true;
+    }
+
+    // Also treat removing any serverOverrides rule as potential downgrade even if no servers match yet
+    if (Object.keys(curCfg?.serverOverrides || {}).length > 0 && Object.keys(targetCfg?.serverOverrides || {}).length === 0) {
+      return true;
+    }
+    return false;
   }
 
   recordManualPin(serverId, toolName) {
@@ -170,14 +198,8 @@ export class ProfileManager {
     this._manualPins.delete(`${serverId}/${toolName}`);
   }
 
-  /**
-   * Merge active profile overrides onto a server config.
-   * Security invariant: profiles can ONLY tighten guardrails (disable enabled servers,
-   * enforce readOnly, append denyTools/askTools/argumentRules, intersect allowTools).
-   */
-  resolveEffectiveServerConfig(serverConfig) {
+  _resolveWithProfile(serverConfig, profile) {
     if (!serverConfig) return null;
-    const { config: profile } = this.getActiveProfile();
     if (!profile) return serverConfig;
 
     const effective = {
@@ -185,7 +207,7 @@ export class ProfileManager {
       policy: {
         ...(serverConfig.policy || {}),
         allowTools: [...(serverConfig.policy?.allowTools || [])],
-        profileAllowTools: [],
+        profileAllowToolsSets: [],
         denyTools: [...(serverConfig.policy?.denyTools || [])],
         askTools: [...(serverConfig.policy?.askTools || [])],
         argumentRules: [...(serverConfig.policy?.argumentRules || [])],
@@ -201,7 +223,6 @@ export class ProfileManager {
       if (!override || typeof override !== "object") continue;
       if (!globMatch(serverConfig.id, pattern)) continue;
 
-      // Tightening-only: profile can disable a server, NEVER re-enable a disabled base server
       if (override.enabled === false) {
         effective.enabled = false;
       }
@@ -220,11 +241,9 @@ export class ProfileManager {
         if (Array.isArray(override.policy.askTools)) {
           effective.policy.askTools = [...new Set([...effective.policy.askTools, ...override.policy.askTools])];
         }
-        // Intersect allowTools rather than overwriting base allowTools!
+        // Each matching override's allowTools is stored as an independent set -> intersected (never unioned!)
         if (Array.isArray(override.policy.allowTools) && override.policy.allowTools.length > 0) {
-          effective.policy.profileAllowTools = [
-            ...new Set([...effective.policy.profileAllowTools, ...override.policy.allowTools]),
-          ];
+          effective.policy.profileAllowToolsSets.push([...override.policy.allowTools]);
         }
         if (Array.isArray(override.policy.argumentRules)) {
           effective.policy.argumentRules = [...effective.policy.argumentRules, ...override.policy.argumentRules];
@@ -232,6 +251,15 @@ export class ProfileManager {
       }
     }
     return effective;
+  }
+
+  /**
+   * Merge active profile overrides onto a server config.
+   * Security invariant: profiles can ONLY tighten guardrails.
+   */
+  resolveEffectiveServerConfig(serverConfig) {
+    const { config: profile } = this.getActiveProfile();
+    return this._resolveWithProfile(serverConfig, profile);
   }
 
   resolveEffectiveRegistryData(data) {

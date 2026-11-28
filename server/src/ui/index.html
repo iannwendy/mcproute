@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="mcproute-csrf" content="__CSRF_TOKEN__" />
   <title>mcproute v2 — Control Center</title>
   <style>
     :root {
@@ -43,93 +44,66 @@
       -webkit-font-smoothing: antialiased;
     }
     header {
-      position: sticky;
-      top: 0;
-      z-index: 20;
+      position: sticky; top: 0; z-index: 20;
       backdrop-filter: blur(12px);
       background: color-mix(in srgb, var(--bg) 84%, transparent);
       border-bottom: 1px solid var(--border);
       padding: 14px 24px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      flex-wrap: wrap;
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 16px; flex-wrap: wrap;
     }
     .brand { display: flex; align-items: center; gap: 10px; }
     .brand-dot {
       width: 10px; height: 10px; border-radius: 50%;
-      background: var(--green);
-      box-shadow: 0 0 12px var(--green);
+      background: var(--green); box-shadow: 0 0 12px var(--green);
+      transition: background .2s, box-shadow .2s;
     }
     .brand h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.02em; }
     .brand span { font-size: 11px; color: var(--muted); font-family: var(--mono); }
     .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     button, select, input {
-      font-family: inherit;
-      font-size: 12px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--surface);
-      color: var(--text);
+      font-family: inherit; font-size: 12px; border-radius: 8px;
+      border: 1px solid var(--border); background: var(--surface); color: var(--text);
       padding: 6px 12px;
     }
-    button { cursor: pointer; font-weight: 500; transition: border-color .15s, background .15s; }
-    button:hover { border-color: var(--accent); background: var(--surface-2); }
+    button:focus-visible, select:focus-visible, input:focus-visible {
+      outline: 2px solid var(--accent); outline-offset: 2px;
+    }
+    button { cursor: pointer; font-weight: 500; transition: border-color .15s, background .15s, opacity .15s; }
+    button:hover:not(:disabled) { border-color: var(--accent); background: var(--surface-2); }
+    button:disabled { opacity: .5; cursor: not-allowed; }
     button.primary { background: var(--accent); color: #04121d; border-color: transparent; font-weight: 600; }
     button.danger { border-color: color-mix(in srgb, var(--red) 45%, var(--border)); color: var(--red); }
     button.ok { border-color: color-mix(in srgb, var(--green) 45%, var(--border)); color: var(--green); }
     main { max-width: 1360px; margin: 0 auto; padding: 20px 24px 60px; display: grid; gap: 18px; }
-    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 12px; }
-    .kpi {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 14px 16px;
-    }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+    .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
     .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
     .kpi-val { font-size: 24px; font-weight: 700; font-family: var(--mono); margin-top: 4px; }
     .kpi-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
-    .panel {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 16px;
-    }
-    .panel-head {
-      display: flex; align-items: center; justify-content: space-between; gap: 10px;
-      margin-bottom: 12px; flex-wrap: wrap;
-    }
+    .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+    .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
     .panel-title { font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
-    .approval-banner {
-      background: color-mix(in srgb, var(--amber) 14%, var(--surface));
-      border: 1px solid var(--amber);
-      border-radius: 12px;
-      padding: 14px 16px;
-      display: none;
-      gap: 10px;
-      flex-direction: column;
+    .banner {
+      border-radius: 12px; padding: 14px 16px; display: none; gap: 10px; flex-direction: column;
     }
-    .approval-banner.active { display: flex; }
+    .banner.active { display: flex; }
+    .approval-banner { background: color-mix(in srgb, var(--amber) 14%, var(--surface)); border: 1px solid var(--amber); }
+    .expired-banner { background: color-mix(in srgb, var(--red) 14%, var(--surface)); border: 1px solid var(--red); color: var(--text); }
     .approval-item {
       display: flex; align-items: center; justify-content: space-between; gap: 12px;
-      background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
-      flex-wrap: wrap;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; flex-wrap: wrap;
     }
-    .server-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 12px; }
+    .server-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 12px; }
     .server-card {
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px 14px;
-      display: flex; flex-direction: column; gap: 8px;
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px 14px; display: flex; flex-direction: column; gap: 8px;
     }
     .server-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
     .server-id { font-family: var(--mono); font-size: 13px; font-weight: 700; word-break: break-all; }
     .badge {
       font-family: var(--mono); font-size: 10px; font-weight: 600;
-      padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border);
-      white-space: nowrap;
+      padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border); white-space: nowrap;
     }
     .st-running { color: var(--green); border-color: color-mix(in srgb, var(--green) 50%, transparent); background: color-mix(in srgb, var(--green) 12%, transparent); }
     .st-sleeping { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
@@ -141,8 +115,8 @@
     .card-btns button { padding: 4px 8px; font-size: 11px; }
     .two-col { display: grid; grid-template-columns: 1.15fr 1fr; gap: 16px; }
     @media (max-width: 960px) { .two-col { grid-template-columns: 1fr; } }
-    .search-row { display: flex; gap: 8px; margin-bottom: 10px; }
-    .search-row input { flex: 1; }
+    .search-row { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+    .search-row input { flex: 1; min-width: 180px; }
     .list { display: flex; flex-direction: column; gap: 6px; max-height: 360px; overflow: auto; }
     .row {
       background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
@@ -164,10 +138,12 @@
     }
     .toast {
       position: fixed; bottom: 20px; right: 20px; z-index: 40;
+      max-width: calc(100vw - 40px);
       background: var(--surface-2); border: 1px solid var(--accent);
       padding: 9px 14px; border-radius: 10px; font-size: 12px;
       display: none; box-shadow: 0 8px 30px rgba(0,0,0,.35);
     }
+    .toast.err { border-color: var(--red); color: var(--red); }
   </style>
 </head>
 <body>
@@ -180,16 +156,21 @@
       </div>
     </div>
     <div class="actions">
-      <select id="profileSelect" title="Active Work Profile"></select>
+      <select id="profileSelect" aria-label="Active Work Profile" title="Active Work Profile"></select>
       <button id="btnSync">Sync Sources</button>
       <button id="btnProbe">Probe 0-Tool</button>
       <button id="btnSleepAll" class="danger">Sleep All</button>
-      <button id="btnTheme">Theme</button>
+      <button id="btnTheme" aria-label="Toggle color theme">Theme</button>
     </div>
   </header>
 
   <main>
-    <section class="approval-banner" id="approvalBanner">
+    <section class="banner expired-banner" id="expiredBanner" role="alert">
+      <strong>Session expired or daemon restarted.</strong>
+      <span class="small">Re-open the fresh one-time login URL printed by <code>mcproute dashboard</code>.</span>
+    </section>
+
+    <section class="banner approval-banner" id="approvalBanner" aria-live="polite">
       <div class="panel-title" style="color: var(--amber);">Pending Interactive Approvals</div>
       <div id="approvalList" class="list"></div>
     </section>
@@ -208,9 +189,10 @@
       <div class="panel">
         <div class="panel-head">
           <div class="panel-title">Unified Search Playground (Tools + Skills)</div>
+          <span class="small muted mono">Press / to focus</span>
         </div>
         <div class="search-row">
-          <input id="searchInput" type="text" placeholder="Search EN/VI (e.g. 'chụp ảnh', 'bigquery', 'electron asar')..." />
+          <input id="searchInput" type="text" aria-label="Search tools and skills" placeholder="Search EN/VI (e.g. 'chụp ảnh', 'bigquery', 'electron asar')..." />
           <button id="btnSearch" class="primary">Search</button>
         </div>
         <div id="searchResults" class="list"></div>
@@ -225,18 +207,32 @@
       </div>
     </section>
 
+    <section class="panel" id="migrationPanel" style="display:none;">
+      <div class="panel-head">
+        <div class="panel-title">Direct MCP Token Bloat & Migration Audit</div>
+        <span class="small muted mono" id="migrationSummary"></span>
+      </div>
+      <div id="migrationList" class="list"></div>
+    </section>
+
     <section class="panel" id="stderrPanel" style="display:none;">
       <div class="panel-head">
         <div class="panel-title" id="stderrTitle">Backend Stderr Inspector</div>
-        <button id="btnCloseStderr">Close</button>
+        <button id="btnCloseStderr" aria-label="Close stderr panel">Close (Esc)</button>
       </div>
       <pre class="stderr-box" id="stderrBody"></pre>
     </section>
   </main>
 
-  <div class="toast" id="toast"></div>
+  <div class="toast" id="toast" aria-live="polite"></div>
 
-  <script>
+  <script nonce="__CSP_NONCE__">
+    const CSRF_TOKEN = document.querySelector('meta[name="mcproute-csrf"]')?.content || "";
+    const savedTheme = localStorage.getItem("mcproute_theme");
+    if (savedTheme === "light" || savedTheme === "dark") {
+      document.documentElement.dataset.theme = savedTheme;
+    }
+
     function esc(s) {
       return String(s ?? "")
         .replace(/&/g, "&amp;")
@@ -246,25 +242,42 @@
         .replace(/'/g, "&#39;");
     }
 
-    function toast(msg) {
+    function toast(msg, isError = false) {
       const el = document.getElementById("toast");
       el.textContent = msg;
+      el.classList.toggle("err", Boolean(isError));
       el.style.display = "block";
       clearTimeout(toast._t);
-      toast._t = setTimeout(() => { el.style.display = "none"; }, 2800);
+      toast._t = setTimeout(() => { el.style.display = "none"; }, isError ? 4200 : 2800);
     }
 
     async function api(url, opts = {}) {
-      const res = await fetch(url, {
-        ...opts,
-        headers: { "content-type": "application/json", ...(opts.headers || {}) },
-      });
+      const method = (opts.method || "GET").toUpperCase();
+      const headers = {
+        ...(method !== "GET" && method !== "HEAD" ? { "content-type": "application/json", "x-mcproute-csrf": CSRF_TOKEN } : {}),
+        ...(opts.headers || {}),
+      };
+      const res = await fetch(url, { ...opts, headers });
+      if (res.status === 401) {
+        document.getElementById("expiredBanner").classList.add("active");
+        throw new Error("Session expired (401). Re-open URL from `mcproute dashboard`.");
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       return data;
     }
 
     let state = null;
+    let refreshSeq = 0;
+    let refreshInFlight = false;
+    let refreshDirty = false;
+    let refreshTimer = null;
+
+    function setDot(color) {
+      const dot = document.getElementById("sseDot");
+      dot.style.background = color;
+      dot.style.boxShadow = `0 0 12px ${color}`;
+    }
 
     function renderKpis(data) {
       const info = data.serversInfo;
@@ -321,15 +334,24 @@
       pinnedBar.innerHTML = (info.pinnedTools || []).map((p) => `
         <span class="chip">
           pin: ${esc(p.server)}/${esc(p.tool)}
-          <button style="padding:1px 6px;font-size:10px;" data-unpin-s="${esc(p.server)}" data-unpin-t="${esc(p.tool)}">x</button>
+          <button style="padding:1px 6px;font-size:10px;" aria-label="Unpin ${esc(p.server)}/${esc(p.tool)}" data-unpin-s="${esc(p.server)}" data-unpin-t="${esc(p.tool)}">x</button>
         </span>
       `).join("");
 
       const grid = document.getElementById("serverGrid");
+      if (!info.servers.length) {
+        grid.innerHTML = `<div class="small muted">No MCP servers registered yet. Run <code>mcproute add &lt;pkg&gt;</code> or click Sync Sources.</div>`;
+        return;
+      }
       grid.innerHTML = info.servers.map((s) => {
         const mem = s.processMetrics?.rssMb ? ` · ${s.processMetrics.rssMb}MB` : "";
         const idle = s.idleRemainingSec !== null ? ` · sleep in ${s.idleRemainingSec}s` : "";
-        const roBadge = s.effectiveReadOnly ? `<span class="badge" style="color:var(--violet);">readOnly</span>` : "";
+        const profileForcedRo = Boolean(s.effectiveReadOnly && !s.rawReadOnly);
+        const roBadge = profileForcedRo
+          ? `<span class="badge" style="color:var(--violet);">RO (profile)</span>`
+          : s.effectiveReadOnly
+            ? `<span class="badge" style="color:var(--violet);">readOnly</span>`
+            : "";
         return `
           <div class="server-card">
             <div class="server-top">
@@ -351,7 +373,7 @@
                 ? `<button data-srv="${esc(s.id)}" data-act="sleep">Sleep</button>`
                 : s.enabled ? `<button data-srv="${esc(s.id)}" data-act="wake">Wake</button>` : ""}
               ${s.enabled && s.cachedToolCount === 0 ? `<button data-srv="${esc(s.id)}" data-act="probe">Probe</button>` : ""}
-              <button data-srv="${esc(s.id)}" data-act="toggle_readonly">${s.policy.readOnly ? "Unlock RW" : "Set RO"}</button>
+              <button data-srv="${esc(s.id)}" data-act="toggle_readonly" ${profileForcedRo ? 'disabled title="Enforced read-only by active profile"' : ""}>${s.rawReadOnly ? "Unlock RW" : "Set RO"}</button>
               <button data-srv="${esc(s.id)}" data-act="toggle_enabled">${s.enabled ? "Disable" : "Enable"}</button>
               <button data-stderr="${esc(s.id)}">Stderr</button>
             </div>
@@ -363,6 +385,10 @@
     function renderAudit(events) {
       document.getElementById("auditCount").textContent = `${events.length} recent events`;
       const list = document.getElementById("auditList");
+      if (!events.length) {
+        list.innerHTML = `<div class="small muted">No audit events yet.</div>`;
+        return;
+      }
       list.innerHTML = [...events].reverse().slice(0, 60).map((e) => `
         <div class="row">
           <div>
@@ -374,16 +400,48 @@
       `).join("");
     }
 
+    function renderMigrationAudit(mig) {
+      const panel = document.getElementById("migrationPanel");
+      if (!mig || !mig.servers || mig.servers.length === 0) {
+        panel.style.display = "none";
+        return;
+      }
+      panel.style.display = "block";
+      document.getElementById("migrationSummary").textContent =
+        `${mig.totalActiveDirectServers} direct servers (~${mig.totalEstimatedTokensPerTurn.toLocaleString()} tok/turn) · ${mig.migratableCount} migratable (~${mig.migratableTokensPerTurn.toLocaleString()} tok/turn savable)`;
+      document.getElementById("migrationList").innerHTML = mig.servers.map((s) => `
+        <div class="row">
+          <div>
+            <div class="mono"><strong>[${esc(s.client)}] ${esc(s.serverKey)}</strong> <span class="badge">${esc(s.recommendedAction)}</span></div>
+            <div class="small muted">~${esc(s.estimatedTokensPerTurn)} tokens/turn (${esc(s.estimateSource)})</div>
+          </div>
+          ${s.recommendedAction === "migrate_to_mcproute"
+            ? `<button class="primary" data-mig-key="${esc(s.serverKey)}" data-mig-client="${esc(s.client)}">Migrate</button>`
+            : `<span class="small muted mono">keep</span>`}
+        </div>
+      `).join("");
+    }
+
     function renderProfiles(profilesInfo) {
       const sel = document.getElementById("profileSelect");
+      if (document.activeElement === sel) return;
       sel.innerHTML = profilesInfo.profiles.map((p) =>
         `<option value="${esc(p.name)}" ${p.active ? "selected" : ""}>Profile: ${esc(p.name)}${p.readOnlyAll ? " (RO)" : ""}</option>`
       ).join("");
     }
 
     async function refresh() {
+      if (refreshInFlight) {
+        refreshDirty = true;
+        return;
+      }
+      refreshInFlight = true;
+      refreshDirty = false;
+      const mySeq = ++refreshSeq;
       try {
-        state = await api("/api/overview");
+        const next = await api("/api/overview");
+        if (mySeq !== refreshSeq) return;
+        state = next;
         document.getElementById("headerMeta").textContent =
           `v2.0 · profile=${state.serversInfo.activeProfile} · ${state.serversInfo.totalCachedToolsManaged} tools · ${state.skillsCount} skills`;
         renderKpis(state);
@@ -391,9 +449,20 @@
         renderServers(state);
         renderAudit(state.recentAudit);
         renderProfiles(state.profiles);
+        renderMigrationAudit(state.migrationAudit);
       } catch (err) {
-        toast(`Refresh failed: ${err.message}`);
+        toast(`Refresh failed: ${err.message}`, true);
+      } finally {
+        refreshInFlight = false;
+        if (refreshDirty) {
+          scheduleRefresh(300);
+        }
       }
+    }
+
+    function scheduleRefresh(delayMs = 350) {
+      clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => refresh(), delayMs);
     }
 
     async function runSearch() {
@@ -424,91 +493,153 @@
         `);
         box.innerHTML = [...toolRows, ...skillRows].join("") || `<div class="small muted">No matches found.</div>`;
       } catch (err) {
-        toast(`Search error: ${err.message}`);
+        toast(`Search error: ${err.message}`, true);
       }
     }
 
-    document.addEventListener("click", async (ev) => {
-      const t = ev.target;
-      if (!(t instanceof HTMLElement)) return;
+    async function withBusy(btn, fn) {
+      if (btn) btn.disabled = true;
       try {
-        if (t.dataset.srv && t.dataset.act) {
-          toast(`Running ${t.dataset.act} on ${t.dataset.srv}...`);
-          await api(`/api/servers/${encodeURIComponent(t.dataset.srv)}/action`, {
+        await fn();
+      } catch (err) {
+        toast(err.message || "Request failed", true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    document.addEventListener("click", (ev) => {
+      const target = ev.target instanceof Element ? ev.target.closest("button") : null;
+      if (!target) return;
+      if (target.dataset.srv && target.dataset.act) {
+        withBusy(target, async () => {
+          toast(`Running ${target.dataset.act} on ${target.dataset.srv}...`);
+          await api(`/api/servers/${encodeURIComponent(target.dataset.srv)}/action`, {
             method: "POST",
-            body: JSON.stringify({ action: t.dataset.act }),
+            body: JSON.stringify({ action: target.dataset.act }),
           });
           await refresh();
-        } else if (t.dataset.stderr) {
-          const r = await api(`/api/servers/${encodeURIComponent(t.dataset.stderr)}/stderr`);
-          document.getElementById("stderrTitle").textContent = `Stderr Tail — ${t.dataset.stderr}`;
+        });
+      } else if (target.dataset.stderr) {
+        withBusy(target, async () => {
+          const r = await api(`/api/servers/${encodeURIComponent(target.dataset.stderr)}/stderr`);
+          document.getElementById("stderrTitle").textContent = `Stderr Tail — ${target.dataset.stderr}`;
           document.getElementById("stderrBody").textContent = (r.lines || []).join("\n") || "(no stderr output)";
-          document.getElementById("stderrPanel").style.display = "block";
-        } else if (t.dataset.approve) {
-          await api(`/api/approvals/${encodeURIComponent(t.dataset.approve)}`, { method: "POST", body: JSON.stringify({ approved: true }) });
+          const panel = document.getElementById("stderrPanel");
+          panel.style.display = "block";
+          panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        });
+      } else if (target.dataset.approve) {
+        withBusy(target, async () => {
+          await api(`/api/approvals/${encodeURIComponent(target.dataset.approve)}`, { method: "POST", body: JSON.stringify({ approved: true }) });
           toast("Approved!");
           await refresh();
-        } else if (t.dataset.deny) {
-          await api(`/api/approvals/${encodeURIComponent(t.dataset.deny)}`, { method: "POST", body: JSON.stringify({ approved: false }) });
+        });
+      } else if (target.dataset.deny) {
+        withBusy(target, async () => {
+          await api(`/api/approvals/${encodeURIComponent(target.dataset.deny)}`, { method: "POST", body: JSON.stringify({ approved: false }) });
           toast("Denied.");
           await refresh();
-        } else if (t.dataset.pinS && t.dataset.pinT) {
-          await api("/api/pins", { method: "POST", body: JSON.stringify({ action: "pin", server: t.dataset.pinS, tool: t.dataset.pinT }) });
-          toast(`Pinned ${t.dataset.pinS}/${t.dataset.pinT}`);
+        });
+      } else if (target.dataset.pinS && target.dataset.pinT) {
+        withBusy(target, async () => {
+          await api("/api/pins", { method: "POST", body: JSON.stringify({ action: "pin", server: target.dataset.pinS, tool: target.dataset.pinT }) });
+          toast(`Pinned ${target.dataset.pinS}/${target.dataset.pinT}`);
           await refresh();
-        } else if (t.dataset.unpinS && t.dataset.unpinT) {
-          await api("/api/pins", { method: "POST", body: JSON.stringify({ action: "unpin", server: t.dataset.unpinS, tool: t.dataset.unpinT }) });
-          toast(`Unpinned ${t.dataset.unpinS}/${t.dataset.unpinT}`);
+        });
+      } else if (target.dataset.unpinS && target.dataset.unpinT) {
+        withBusy(target, async () => {
+          await api("/api/pins", { method: "POST", body: JSON.stringify({ action: "unpin", server: target.dataset.unpinS, tool: target.dataset.unpinT }) });
+          toast(`Unpinned ${target.dataset.unpinS}/${target.dataset.unpinT}`);
           await refresh();
-        }
-      } catch (err) {
-        toast(`Action failed: ${err.message}`);
+        });
+      } else if (target.dataset.migKey) {
+        withBusy(target, async () => {
+          await api("/api/migrate", {
+            method: "POST",
+            body: JSON.stringify({ serverKey: target.dataset.migKey, client: target.dataset.migClient }),
+          });
+          toast(`Migrated ${target.dataset.migKey} cleanly!`);
+          await refresh();
+        });
       }
     });
 
     document.getElementById("profileSelect").addEventListener("change", async (e) => {
+      const sel = e.target;
+      const prev = state?.serversInfo?.activeProfile || "default";
       try {
-        await api(`/api/profiles/${encodeURIComponent(e.target.value)}`, { method: "POST", body: JSON.stringify({ prewarm: false }) });
-        toast(`Switched profile to ${e.target.value}`);
+        await api(`/api/profiles/${encodeURIComponent(sel.value)}`, { method: "POST", body: JSON.stringify({ prewarm: false }) });
+        toast(`Switched profile to ${sel.value}`);
         await refresh();
       } catch (err) {
-        toast(err.message);
+        sel.value = prev;
+        toast(err.message, true);
       }
     });
-    document.getElementById("btnSync").addEventListener("click", async () => {
-      const r = await api("/api/sync", { method: "POST", body: "{}" });
-      toast(`Synced: +${(r.added || []).length} servers`);
-      await refresh();
-    });
-    document.getElementById("btnProbe").addEventListener("click", async () => {
-      toast("Probing 0-tool servers...");
-      const r = await api("/api/probe-missing", { method: "POST", body: "{}" });
-      toast(`Probed ${(r.probed || []).length} servers (${(r.failed || []).length} failed)`);
-      await refresh();
-    });
-    document.getElementById("btnSleepAll").addEventListener("click", async () => {
-      await api("/api/sleep-all", { method: "POST", body: "{}" });
-      toast("All running servers put to sleep.");
-      await refresh();
-    });
+    document.getElementById("btnSync").addEventListener("click", (e) =>
+      withBusy(e.currentTarget, async () => {
+        const r = await api("/api/sync", { method: "POST", body: "{}" });
+        toast(`Synced: +${(r.added || []).length} servers`);
+        await refresh();
+      })
+    );
+    document.getElementById("btnProbe").addEventListener("click", (e) =>
+      withBusy(e.currentTarget, async () => {
+        toast("Probing 0-tool servers...");
+        const r = await api("/api/probe-missing", { method: "POST", body: "{}" });
+        toast(`Probed ${(r.probed || []).length} servers (${(r.failed || []).length} failed)`);
+        await refresh();
+      })
+    );
+    document.getElementById("btnSleepAll").addEventListener("click", (e) =>
+      withBusy(e.currentTarget, async () => {
+        await api("/api/sleep-all", { method: "POST", body: "{}" });
+        toast("All running servers put to sleep.");
+        await refresh();
+      })
+    );
     document.getElementById("btnTheme").addEventListener("click", () => {
       const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
       document.documentElement.dataset.theme = next;
+      localStorage.setItem("mcproute_theme", next);
     });
     document.getElementById("btnCloseStderr").addEventListener("click", () => {
       document.getElementById("stderrPanel").style.display = "none";
     });
     document.getElementById("btnSearch").addEventListener("click", runSearch);
     document.getElementById("searchInput").addEventListener("keydown", (e) => { if (e.key === "Enter") runSearch(); });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        document.getElementById("stderrPanel").style.display = "none";
+      } else if (e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) {
+        e.preventDefault();
+        document.getElementById("searchInput").focus();
+      }
+    });
 
-    // Live SSE event stream
+    // Live SSE stream with incremental audit rendering & debounced overview refresh (zero refresh storm!)
     const es = new EventSource("/api/events");
-    es.addEventListener("connected", () => { document.getElementById("sseDot").style.background = "var(--green)"; });
-    es.addEventListener("server_state", () => refresh());
-    es.addEventListener("approval", () => refresh());
-    es.addEventListener("pins", () => refresh());
-    es.addEventListener("audit", () => refresh());
-    es.onerror = () => { document.getElementById("sseDot").style.background = "var(--amber)"; };
+    es.addEventListener("connected", () => setDot("var(--green)"));
+    es.addEventListener("audit", (ev) => {
+      try {
+        const rec = JSON.parse(ev.data);
+        if (state && Array.isArray(state.recentAudit)) {
+          state.recentAudit.push(rec);
+          if (state.recentAudit.length > 100) state.recentAudit.shift();
+          renderAudit(state.recentAudit);
+        }
+      } catch {
+        // ignore
+      }
+    });
+    es.addEventListener("server_state", () => scheduleRefresh(450));
+    es.addEventListener("approval", () => scheduleRefresh(120));
+    es.addEventListener("pins", () => scheduleRefresh(300));
+    es.onerror = () => {
+      setDot("var(--amber)");
+      document.getElementById("headerMeta").textContent = "v2.0 · reconnecting SSE...";
+    };
 
     refresh();
   </script>

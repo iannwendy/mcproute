@@ -52,10 +52,17 @@ function ensureSecureSpillDir(spillDir) {
   if (stat.isSymbolicLink() || !stat.isDirectory()) {
     throw new Error(`Unsafe spillDir "${spillDir}": must be a real directory, not a symlink.`);
   }
+  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+    throw new Error(`Unsafe spillDir "${spillDir}": not owned by current user.`);
+  }
   try {
     fs.chmodSync(spillDir, 0o700);
   } catch {
-    // ignore on platforms without POSIX chmod
+    // checked below
+  }
+  const checked = fs.lstatSync(spillDir);
+  if (process.platform !== "win32" && (checked.mode & 0o077) !== 0) {
+    throw new Error(`Unsafe spillDir "${spillDir}": group/world permissions must be 0700.`);
   }
 }
 
@@ -166,8 +173,9 @@ export function applyOutputGuard(
   const notice = noticeLines.join("\n");
   const previewText = tail ? `${head}\n${notice}\n${tail}` : `${head}\n${notice}`;
 
+  const { structuredContent: _droppedStructured, ...restResult } = result;
   const guardedResult = {
-    ...result,
+    ...restResult,
     content: [{ type: "text", text: previewText }, ...preservedNonText],
   };
 

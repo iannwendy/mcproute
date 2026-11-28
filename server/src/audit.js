@@ -112,6 +112,10 @@ function applyEventToStats(stats, ev) {
   if (isErr) stats.totalErrors += 1;
   if (isCached) stats.totalCacheHits += 1;
 
+  if (!stats.byTool.has(key) && stats.byTool.size >= 2000) {
+    const oldest = stats.byTool.keys().next().value;
+    if (oldest !== undefined) stats.byTool.delete(oldest);
+  }
   const tStat = stats.byTool.get(key) || {
     server,
     tool,
@@ -222,6 +226,15 @@ export class AuditLogger {
       // Never break tool execution due to audit I/O failure.
     }
     return record;
+  }
+
+  getRecentEvents(limit = 80) {
+    const cap = Math.max(1, Math.min(this._maxRing, Number(limit) || 80));
+    if (this._recentRing.length === 0 && this.logPath && fs.existsSync(this.logPath)) {
+      const fromDisk = this.readEvents({ limit: cap });
+      this._recentRing.push(...fromDisk.slice(-this._maxRing));
+    }
+    return this._recentRing.slice(-cap);
   }
 
   readEvents({ limit = 100, server = null, event = null, sinceMs = 0 } = {}) {

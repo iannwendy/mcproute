@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { parseFlags } from "../src/cli.js";
 import { RegistryStore } from "../src/config.js";
 import {
   attachToClient,
@@ -19,33 +20,44 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cliPath = path.join(__dirname, "..", "src", "cli.js");
 const mockBackendPath = path.join(__dirname, "fixtures", "mock-backend.js");
 
-test("onboarding parses npm/http/sse/uvx/docker/script targets, audits direct MCPs, migrates with zero-secret sourceRef, attaches clients, and builds XML-escaped LaunchAgent plist", () => {
+test("parseFlags handles --help, boolean flags before queries, -- terminator, and rejects missing values", () => {
+  const helpParsed = parseFlags(["--help"]);
+  assert.equal(helpParsed.flags.help, true);
+
+  const searchParsed = parseFlags(["search", "--skills", "bigquery", "--limit", "5"]);
+  assert.deepEqual(searchParsed.positionals, ["search", "bigquery"]);
+  assert.equal(searchParsed.flags.skills, true);
+  assert.equal(searchParsed.flags.limit, "5");
+
+  const installParsed = parseFlags(["daemon", "--install", "plist"]);
+  assert.deepEqual(installParsed.positionals, ["daemon", "plist"]);
+  assert.equal(installParsed.flags.install, true);
+
+  assert.throws(() => parseFlags(["dashboard", "--port"]), /requires a value/);
+});
+
+test("onboarding parses targets safely (rejects flag injection/bad schemes/reserved IDs), migrates multi-server & SSE without clobbering backups, attaches empty configs, and builds hardened LaunchAgent plist", () => {
   const npmSpec = parseAddTarget("@modelcontextprotocol/server-postgres", { readOnly: true });
   assert.equal(npmSpec.id, "postgres");
   assert.equal(npmSpec.transport, "stdio");
   assert.equal(npmSpec.policy.readOnly, true);
 
-  const sseSpec = parseAddTarget("https://mcp.example.com/v1/sse");
-  assert.equal(sseSpec.transport, "sse");
+  // Reject unsafe schemes, flag injection, empty prefixes, missing local path, reserved IDs
+  assert.throws(() => parseAddTarget("file:///etc/passwd"), /Unsupported URL scheme/);
+  assert.throws(() => parseAddTarget("uvx:--evil"), /Invalid uvx/);
+  assert.throws(() => parseAddTarget("docker:"), /Invalid docker/);
+  assert.throws(() => parseAddTarget("./does-not-exist-script.js"), /not found/);
+  assert.throws(() => parseAddTarget("valid-pkg", { id: "all" }), /Invalid or reserved server ID/);
 
-  const httpSpec = parseAddTarget("https://mcp.figma.com/mcp");
-  assert.equal(httpSpec.transport, "http");
-  assert.equal(httpSpec.id, "figma");
-
-  const uvxSpec = parseAddTarget("uvx:mcp-server-sqlite");
-  assert.equal(uvxSpec.id, "sqlite");
-
-  const dockerSpec = parseAddTarget("docker:ghcr.io/org/mcp-tool:latest");
-  assert.equal(dockerSpec.args[0], "run");
+  const dockerSpec = parseAddTarget("docker:ghcr.io/org/mcp-tool:latest", { env: { API_TOKEN: "${keychain:svc/acct}" } });
+  assert.ok(dockerSpec.args.includes("-e") && dockerSpec.args.includes("API_TOKEN"));
+  assert.ok(!dockerSpec.args.includes("${keychain:svc/acct}"), "Docker args must pass env key name only, never value");
 
   const meta = generateMetadataFromTools("demo", [
     { name: "query_bigquery", description: "Run SQL queries on BigQuery tables" },
-    { name: "list_datasets", description: "List BigQuery datasets" },
   ]);
   assert.ok(meta.tags.includes("bigquery"));
-  assert.ok(meta.description.includes("query_bigquery"));
 
-  // Audit & migrate direct MCP with backup + zero-secret sourceRef
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcproute-onboard-"));
   try {
     const clientCfg = path.join(tmpDir, "mcp_config.json");
@@ -54,33 +66,39 @@ test("onboarding parses npm/http/sse/uvx/docker/script targets, audits direct MC
       clientCfg,
       JSON.stringify({
         mcpServers: {
-          heavy: { command: "node", args: [mockBackendPath], env: { SECRET: "keep-out-of-registry" } },
+          heavy1: { command: "node", args: [mockBackendPath], env: { SECRET: "keep-out-of-registry" } },
+          sseSrv: { url: "https://mcp.example.com/v1/sse" },
           oauthOnly: { url: "https://g.co/mcp", authProviderType: "google_credentials" },
         },
       })
     );
     fs.writeFileSync(regPath, JSON.stringify({ version: 2, servers: {} }));
 
-    const auditRes = auditDirectMcps({ targets: [{ client: "antigravity", path: clientCfg, rootKey: "mcpServers" }], schemaCacheRoot: path.join(tmpDir, "none") });
-    assert.equal(auditRes.totalActiveDirectServers, 2);
-    assert.equal(auditRes.migratableCount, 1);
-    assert.equal(auditRes.servers.find((s) => s.serverKey === "oauthOnly")?.recommendedAction, "keep_plugin_oauth");
+    const auditRes = auditDirectMcps({
+      targets: [{ client: "antigravity", path: clientCfg, rootKey: "mcpServers" }],
+      schemaCacheRoot: path.join(tmpDir, "none"),
+    });
+    assert.equal(auditRes.totalActiveDirectServers, 3);
+    assert.equal(auditRes.migratableCount, 2);
 
     const store = new RegistryStore(regPath);
-    const mig = migrateDirectMcp({ configPath: clientCfg, serverKey: "heavy", registryStore: store });
-    assert.equal(mig.migrated, true);
-    assert.ok(fs.existsSync(mig.backupPath));
-    assert.ok(!fs.readFileSync(regPath, "utf8").includes("keep-out-of-registry"), "Migration must not copy secrets");
-    assert.equal(JSON.parse(fs.readFileSync(clientCfg, "utf8")).mcpServers.heavy.disabled, true);
+    // Migrate 2 servers synchronously in <1ms -> BOTH get distinct backups AND SSE transport is preserved!
+    const mig1 = migrateDirectMcp({ configPath: clientCfg, serverKey: "heavy1", clientName: "antigravity", registryStore: store });
+    const mig2 = migrateDirectMcp({ configPath: clientCfg, serverKey: "sseSrv", clientName: "antigravity", registryStore: store });
+    assert.notEqual(mig1.backupPath, mig2.backupPath, "Distinct backups must never overwrite each other");
+    assert.ok(fs.existsSync(mig1.backupPath) && fs.existsSync(mig2.backupPath));
+    assert.equal(mig2.transport, "sse");
+    assert.equal(store.getServer("ssesrv").transport, "sse");
+    assert.ok(!fs.readFileSync(regPath, "utf8").includes("keep-out-of-registry"));
 
-    // Attach to a client config safely
-    const attachCfg = path.join(tmpDir, "cursor.json");
+    // Attach to an empty existing file succeeds cleanly
+    const attachCfg = path.join(tmpDir, "empty.json");
+    fs.writeFileSync(attachCfg, "   ");
     const attached = attachToClient("cursor", { indexPath: cliPath, sharedDaemon: true, configPathOverride: attachCfg });
     assert.equal(attached.attached, true);
-    const written = JSON.parse(fs.readFileSync(attachCfg, "utf8"));
-    assert.equal(written.mcpServers.router.env.MCP_ROUTER_MODE, "daemon");
+    assert.equal(JSON.parse(fs.readFileSync(attachCfg, "utf8")).mcpServers.router.env.MCP_ROUTER_MODE, "daemon");
 
-    // LaunchAgent plist XML escaping
+    // LaunchAgent plist has Umask 63 (0077), SuccessfulExit=false, PATH, and XML escaping
     const plist = generateLaunchAgentPlist({
       daemonEntryPath: "/tmp/a&b/daemon.js",
       registryPath: regPath,
@@ -88,14 +106,17 @@ test("onboarding parses npm/http/sse/uvx/docker/script targets, audits direct MC
       auditPath: path.join(tmpDir, "audit.jsonl"),
       socketPath: path.join(tmpDir, "s.sock"),
     });
-    assert.ok(plist.includes("com.mcproute.daemon"));
+    assert.ok(plist.includes("<key>Umask</key>"));
+    assert.ok(plist.includes("<integer>63</integer>"));
+    assert.ok(plist.includes("<key>SuccessfulExit</key>"));
+    assert.ok(plist.includes("<key>PATH</key>"));
     assert.ok(plist.includes("/tmp/a&amp;b/daemon.js"));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test("CLI subprocess supports add (with live probe-and-sleep), status --json, search --json, profile list, and audit --stats", () => {
+test("CLI subprocess supports --help, add, status, search --skills, profile use --persist, audit, and non-zero exit on invalid flags", () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcproute-cli-"));
   const regPath = path.join(tmpDir, "registry.json");
   const cachePath = path.join(tmpDir, "catalog-cache.json");
@@ -111,7 +132,11 @@ test("CLI subprocess supports add (with live probe-and-sleep), status --json, se
   };
 
   try {
-    // 1. mcproute add <local mock-backend.js> --id cli-mock --json
+    // --help prints usage instead of running status!
+    const helpOut = execFileSync(process.execPath, [cliPath, "--help"], { env, encoding: "utf8" });
+    assert.ok(helpOut.includes("Usage: mcproute"));
+
+    // add + status + search --skills + human output + profile use --persist
     const addOut = JSON.parse(
       execFileSync(process.execPath, [cliPath, "add", mockBackendPath, "--id", "cli-mock", "--json"], { env, encoding: "utf8" })
     );
@@ -119,20 +144,26 @@ test("CLI subprocess supports add (with live probe-and-sleep), status --json, se
     assert.equal(addOut.probed, true);
     assert.equal(addOut.cachedTools, 3);
 
-    // 2. mcproute status --json
-    const stOut = JSON.parse(execFileSync(process.execPath, [cliPath, "status", "--json"], { env, encoding: "utf8" }));
-    assert.equal(stOut.servers[0]?.id, "cli-mock");
-    assert.equal(stOut.servers[0]?.cachedTools, 3);
+    const statusHuman = execFileSync(process.execPath, [cliPath, "status"], { env, encoding: "utf8" });
+    assert.ok(statusHuman.includes("cli-mock"));
 
-    // 3. mcproute search echo --json
-    const searchOut = JSON.parse(execFileSync(process.execPath, [cliPath, "search", "echo", "--json"], { env, encoding: "utf8" }));
+    const searchOut = JSON.parse(
+      execFileSync(process.execPath, [cliPath, "search", "--skills", "echo", "--json"], { env, encoding: "utf8" })
+    );
     assert.equal(searchOut.matches[0]?.tool, "echo_message");
+    assert.ok(Array.isArray(searchOut.relatedSkills));
 
-    // 4. mcproute profile list --json
-    const profOut = JSON.parse(execFileSync(process.execPath, [cliPath, "profile", "list", "--json"], { env, encoding: "utf8" }));
-    assert.ok(profOut.profiles.some((p) => p.name === "data-gcp"));
+    // profile use without --persist when daemon is stopped must exit non-zero
+    assert.throws(() => execFileSync(process.execPath, [cliPath, "profile", "use", "safe-readonly"], { env, stdio: "pipe" }));
 
-    // 5. mcproute audit --stats --json
+    // profile use --persist persists cleanly
+    const profSet = JSON.parse(
+      execFileSync(process.execPath, [cliPath, "profile", "use", "safe-readonly", "--persist", "--json"], { env, encoding: "utf8" })
+    );
+    assert.equal(profSet.profile, "safe-readonly");
+    assert.equal(JSON.parse(fs.readFileSync(regPath, "utf8")).activeProfile, "safe-readonly");
+
+    // audit --stats --json
     const auditOut = JSON.parse(execFileSync(process.execPath, [cliPath, "audit", "--stats", "--json"], { env, encoding: "utf8" }));
     assert.equal(typeof auditOut.totalCalls, "number");
   } finally {

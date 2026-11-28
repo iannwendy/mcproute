@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 
 const SERVICE_RE = /^[A-Za-z0-9._:@+ -]{1,128}$/;
 const ACCOUNT_RE = /^[A-Za-z0-9._:@+/ -]{1,128}$/;
@@ -24,11 +24,24 @@ export function parseKeychainRef(rawRef) {
 }
 
 function defaultExecSecurity(args, input = undefined) {
+  if (input !== undefined) {
+    const res = spawnSync("/usr/bin/security", args, {
+      encoding: "utf8",
+      timeout: 5000,
+      input,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    if (res.error) throw res.error;
+    const stderr = String(res.stderr || "").trim();
+    if (res.status !== 0 || stderr.length > 0) {
+      throw new Error(stderr || `macOS security command exited with status ${res.status}`);
+    }
+    return res.stdout || "";
+  }
   return execFileSync("/usr/bin/security", args, {
     encoding: "utf8",
     timeout: 5000,
-    input,
-    stdio: [input !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+    stdio: ["ignore", "pipe", "pipe"],
   });
 }
 
@@ -95,11 +108,14 @@ export class KeychainResolver {
       throw new Error("macOS Keychain storage is only supported on darwin.");
     }
     const svc = String(service || "").trim();
-    const acct = account !== undefined && account !== null && String(account).trim() !== "" ? String(account).trim() : null;
+    const acct =
+      account !== undefined && account !== null && String(account).trim() !== ""
+        ? String(account).trim()
+        : process.env.USER || "default";
     if (!svc || svc.startsWith("-") || !SERVICE_RE.test(svc)) {
       throw new Error(`Invalid keychain service name: "${svc}"`);
     }
-    if (acct !== null && (!acct || acct.startsWith("-") || !ACCOUNT_RE.test(acct))) {
+    if (!acct || acct.startsWith("-") || !ACCOUNT_RE.test(acct)) {
       throw new Error(`Invalid keychain account name: "${acct}"`);
     }
     if (typeof value !== "string" || value.length === 0) {
@@ -107,9 +123,7 @@ export class KeychainResolver {
     }
     const hexSecret = Buffer.from(value, "utf8").toString("hex");
     const quoteArg = (s) => `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
-    const parts = ["add-generic-password", "-U", "-s", quoteArg(svc)];
-    if (acct) parts.push("-a", quoteArg(acct));
-    parts.push("-X", hexSecret);
+    const parts = ["add-generic-password", "-U", "-s", quoteArg(svc), "-a", quoteArg(acct), "-X", hexSecret];
 
     this.execSecurity(["-i"], `${parts.join(" ")}\n`);
     this.clearCache();

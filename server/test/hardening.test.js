@@ -37,9 +37,12 @@ test("Hardening: readOnly intersects allowTools, blocks camelCase/execute_sql, S
   assert.equal(isToolReadOnly("execute_sql"), false);
   assert.equal(isToolReadOnly("list_tables"), true);
 
-  // SQL state-machine lexer defeats string-literal comment smuggling & MySQL executable comments!
+  // SQL state-machine lexer defeats string-literal comment smuggling, MySQL executable comments,
+  // Postgres/SQLite backslash-quote differentials (\'), and BigQuery/MySQL # line comment differentials!
   assert.equal(analyzeSqlForMutation("SELECT '/*'; DROP TABLE users; SELECT '*/'").mutating, true);
   assert.equal(analyzeSqlForMutation("/*!50000 DROP TABLE users */").mutating, true);
+  assert.equal(analyzeSqlForMutation("SELECT 'a\\'; DROP TABLE users; --'").mutating, true);
+  assert.equal(analyzeSqlForMutation("SELECT 1 # '\n; DELETE FROM prod.orders WHERE TRUE; # '").mutating, true);
   assert.equal(analyzeSqlForMutation("SELECT 1; DELETE FROM users").mutating, true);
   assert.equal(analyzeSqlForMutation("COPY users TO PROGRAM 'id'").mutating, true);
 

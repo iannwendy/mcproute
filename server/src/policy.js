@@ -9,9 +9,9 @@ const EXPLICIT_READ_VERB_RE =
   /^(get|list|read|search|find|describe|inspect|fetch|view|show|check|count|ping|health|status|echo|take_screenshot|screenshot|snapshot|analyze)(_|$)/i;
 
 const STRICT_SQL_KEY_RE = /(^|_)(sql|statement|stmt|ddl|dml|mutation|sql_query|raw_sql|query_string|queries|sql_text)(_|$)/i;
-const GENERIC_QUERY_KEY_RE = /(^|_)(query|command|cmd|script)(_|$)/i;
+const GENERIC_QUERY_KEY_RE = /(^|_)(query|command|cmd|script|q|body|code|text|expression|expr)(_|$)/i;
 const SQL_STRUCTURAL_HINT_RE =
-  /(?:^\s*(?:SELECT|WITH|EXPLAIN|SHOW|DESCRIBE|DROP|DELETE|TRUNCATE|ALTER|INSERT|UPDATE|REPLACE|MERGE|CREATE|GRANT|REVOKE|COPY|DO|PRAGMA|LOAD|PREPARE|UPSERT|EXEC|EXECUTE|CALL|SET)\b)|(?:\b(?:FROM|INTO|TABLE|DATABASE|SCHEMA|VALUES|WHERE)\b)|;/i;
+  /(?:^\s*(?:SELECT|WITH|EXPLAIN|SHOW|DESCRIBE|DROP|DELETE|TRUNCATE|ALTER|INSERT|UPDATE|REPLACE|MERGE|CREATE|GRANT|REVOKE|ATTACH|DETACH|VACUUM|REINDEX|COPY|DO|EXPORT\s+DATA|PRAGMA|LOAD\s+DATA|PREPARE|UPSERT|EXEC|EXECUTE|CALL|SET)\b)|(?:\b(?:FROM|INTO|TABLE|DATABASE|SCHEMA|VALUES|WHERE)\b)|;/i;
 
 const SQL_MUTATING_RE =
   /\b(DROP|DELETE|TRUNCATE|ALTER|INSERT|UPDATE|REPLACE\s+INTO|MERGE|CREATE|GRANT|REVOKE|ATTACH|DETACH|VACUUM|REINDEX|COPY|DO|EXPORT\s+DATA|PRAGMA|LOAD\s+DATA|PREPARE|UPSERT|EXEC(?:UTE)?|CALL|SET\s+(?:ROLE|SESSION)|INTO\s+(?:OUTFILE|DUMPFILE|TEMP|TABLE))\b/i;
@@ -73,15 +73,7 @@ export function matchesAny(value, patterns = []) {
   return patterns.some((pat) => globMatch(value, pat));
 }
 
-/**
- * State-machine SQL tokenizer that respects single/double/dollar-quoted string literals,
- * rejects MySQL executable comments (`/*!...`), strips safe comments and string literals
- * to prevent both comment-injection bypasses and false positives on quoted values.
- */
-export function analyzeSqlForMutation(rawSql) {
-  const src = String(rawSql || "");
-  if (!src.trim()) return { mutating: false };
-
+function lexSqlSingleDialect(src, { backslashEscapes = false } = {}) {
   let out = "";
   let i = 0;
   const n = src.length;
@@ -92,25 +84,51 @@ export function analyzeSqlForMutation(rawSql) {
     const ch = src[i];
     const next = i + 1 < n ? src[i + 1] : "";
 
-    // Single-quoted SQL string literal ('...' with '' escape)
+    // BigQuery triple-quoted string literals '''...''' or """..."""
+    if ((ch === "'" && src.slice(i, i + 3) === "'''") || (ch === '"' && src.slice(i, i + 3) === '"""')) {
+      const delim = src.slice(i, i + 3);
+      sawNonWsSinceSemi = true;
+      i += 3;
+      let closed = false;
+      while (i < n) {
+        if (backslashEscapes && src[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (src.slice(i, i + 3) === delim) {
+          i += 3;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) return { mutating: true, reason: "unterminated triple-quoted SQL literal in readOnly mode" };
+      out += " '' ";
+      continue;
+    }
+
+    // Single-quoted SQL string literal
     if (ch === "'") {
       sawNonWsSinceSemi = true;
       i += 1;
+      let closed = false;
       while (i < n) {
         if (src[i] === "'" && src[i + 1] === "'") {
           i += 2;
           continue;
         }
-        if (src[i] === "\\") {
+        if (backslashEscapes && src[i] === "\\") {
           i += 2;
           continue;
         }
         if (src[i] === "'") {
           i += 1;
+          closed = true;
           break;
         }
         i += 1;
       }
+      if (!closed) return { mutating: true, reason: "unterminated SQL string literal in readOnly mode" };
       out += " '' ";
       continue;
     }
@@ -123,6 +141,11 @@ export function analyzeSqlForMutation(rawSql) {
       while (i < n) {
         if (src[i] === '"' && src[i + 1] === '"') {
           out += '""';
+          i += 2;
+          continue;
+        }
+        if (backslashEscapes && src[i] === "\\") {
+          out += src.slice(i, i + 2);
           i += 2;
           continue;
         }
@@ -139,16 +162,17 @@ export function analyzeSqlForMutation(rawSql) {
       if (tagMatch) {
         const tag = tagMatch[0];
         const endIdx = src.indexOf(tag, i + tag.length);
+        if (endIdx === -1) return { mutating: true, reason: "unterminated dollar-quoted SQL literal in readOnly mode" };
         sawNonWsSinceSemi = true;
         out += " '' ";
-        i = endIdx === -1 ? n : endIdx + tag.length;
+        i = endIdx + tag.length;
         continue;
       }
     }
 
-    // Line comment --
-    if (ch === "-" && next === "-") {
-      i += 2;
+    // Line comments: `--` (ANSI/PG/SQLite/BigQuery) and `#` (BigQuery/MySQL)
+    if ((ch === "-" && next === "-") || ch === "#") {
+      i += ch === "#" ? 1 : 2;
       while (i < n && src[i] !== "\n" && src[i] !== "\r") i += 1;
       out += " ";
       continue;
@@ -161,7 +185,7 @@ export function analyzeSqlForMutation(rawSql) {
       }
       const endIdx = src.indexOf("*/", i + 2);
       if (endIdx === -1) {
-        return { mutating: true, reason: "Unterminated SQL block comment in readOnly mode" };
+        return { mutating: true, reason: "unterminated SQL block comment in readOnly mode" };
       }
       out += " ";
       i = endIdx + 2;
@@ -188,6 +212,20 @@ export function analyzeSqlForMutation(rawSql) {
   if (statementCount > 1) {
     return { mutating: true, reason: "stacked multi-statement SQL (;) is blocked in readOnly mode" };
   }
+  return { mutating: false };
+}
+
+/**
+ * Dual-dialect state-machine SQL lexer (evaluates BOTH ANSI/Postgres/SQLite `''`-only
+ * and MySQL/BigQuery `\'`-escape rules + `#` line comments; fails CLOSED if EITHER detects mutation).
+ */
+export function analyzeSqlForMutation(rawSql) {
+  const src = String(rawSql || "");
+  if (!src.trim()) return { mutating: false };
+  const ansiVerdict = lexSqlSingleDialect(src, { backslashEscapes: false });
+  if (ansiVerdict.mutating) return ansiVerdict;
+  const mysqlVerdict = lexSqlSingleDialect(src, { backslashEscapes: true });
+  if (mysqlVerdict.mutating) return mysqlVerdict;
   return { mutating: false };
 }
 
@@ -293,7 +331,17 @@ export function evaluateToolPolicy(serverConfig, toolName, sessionCallCount = 0,
       reason: `Tool "${toolName}" on "${serverConfig.id}" is not in policy.allowTools.`,
     };
   }
-  if (Array.isArray(policy.profileAllowTools) && policy.profileAllowTools.length > 0 && !matchesAny(toolName, policy.profileAllowTools)) {
+    if (Array.isArray(policy.profileAllowToolsSets)) {
+    for (const set of policy.profileAllowToolsSets) {
+      if (Array.isArray(set) && set.length > 0 && !matchesAny(toolName, set)) {
+        return {
+          allowed: false,
+          action: "deny",
+          reason: `Tool "${toolName}" on "${serverConfig.id}" is not in active profile allowTools.`,
+        };
+      }
+    }
+  } else if (Array.isArray(policy.profileAllowTools) && policy.profileAllowTools.length > 0 && !matchesAny(toolName, policy.profileAllowTools)) {
     return {
       allowed: false,
       action: "deny",
@@ -575,7 +623,7 @@ export class ApprovalManager {
         server,
         tool,
         args: safeArgs,
-        reason,
+        reason: scrubSecretValues(String(reason || "")),
         createdAt: new Date(now).toISOString(),
         expiresAt: new Date(now + waitMs).toISOString(),
         timer,

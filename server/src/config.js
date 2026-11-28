@@ -228,6 +228,25 @@ export function resolveSourceRef(sourceRef) {
   }
 }
 
+export function ensureRegistrySeeded(registryPath, exampleRegistryPath) {
+  const target = expandHome(registryPath);
+  if (fs.existsSync(target) || !exampleRegistryPath || !fs.existsSync(exampleRegistryPath)) return false;
+  fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+  const content = fs.readFileSync(exampleRegistryPath, "utf8");
+  const tmp = `${target}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+  fs.writeFileSync(tmp, content, { mode: 0o600, flag: "wx" });
+  try {
+    fs.renameSync(tmp, target);
+  } catch {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // ignore
+    }
+  }
+  return true;
+}
+
 export class RegistryStore {
   constructor(registryPath) {
     this.registryPath = expandHome(registryPath);
@@ -437,12 +456,19 @@ export class RegistryStore {
   saveRaw(nextRaw) {
     fs.mkdirSync(path.dirname(this.registryPath), { recursive: true, mode: 0o700 });
     const tmp = `${this.registryPath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify(nextRaw, null, 2)}\n`, { mode: 0o600 });
+    fs.writeFileSync(tmp, `${JSON.stringify(nextRaw, null, 2)}\n`, { mode: 0o600, flag: "wx" });
     fs.renameSync(tmp, this.registryPath);
     return this.load(true).data;
   }
 
   upsertServer(serverId, serverSpec, { clearOppositeTransport = false } = {}) {
+    if (
+      typeof serverId !== "string" ||
+      !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(serverId) ||
+      ["all", "__proto__", "constructor", "prototype"].includes(serverId.toLowerCase())
+    ) {
+      throw new Error(`Invalid or reserved server ID "${serverId}".`);
+    }
     const raw = this.getRaw();
     raw.servers = raw.servers || {};
     const prev = Object.prototype.hasOwnProperty.call(raw.servers, serverId) ? raw.servers[serverId] : {};

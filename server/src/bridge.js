@@ -2,15 +2,20 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { scrubSecretValues } from "./audit.js";
 import { summarizeText } from "./catalog.js";
+import { expandHome } from "./config.js";
 import { getDefaultDaemonPaths, probeUnixSocket } from "./daemon.js";
 import { jsonSchemaToZodShape } from "./pinning.js";
+import { META_TOOL_DEFS } from "./schemas.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const daemonEntryPath = path.join(__dirname, "daemon-entry.js");
+const MAX_CLIENT_BUFFER_BYTES = 8 * 1024 * 1024;
 
 function jsonResult(data, isError = false) {
   return {
@@ -28,7 +33,7 @@ export async function ensureDaemonRunning({
   dashboardPort = 4319,
   waitMs = 5000,
 } = {}) {
-  const targetSock = socketPath || getDefaultDaemonPaths().socketPath;
+  const targetSock = expandHome(socketPath || getDefaultDaemonPaths().socketPath);
   if (await probeUnixSocket(targetSock)) {
     return { started: false, socketPath: targetSock };
   }
@@ -47,12 +52,36 @@ export async function ensureDaemonRunning({
     stdio: "ignore",
     env,
   });
+
+  let exitedEarly = false;
+  let exitCode = null;
+  child.once("exit", (code) => {
+    exitedEarly = true;
+    exitCode = code;
+  });
   child.unref();
 
   const deadline = Date.now() + waitMs;
   while (Date.now() < deadline) {
     if (await probeUnixSocket(targetSock, 300)) {
-      return { started: true, pid: child.pid, socketPath: targetSock };
+      let realPid = child.pid;
+      try {
+        const metaPath = path.join(path.dirname(targetSock), "mcprouted.json");
+        if (fs.existsSync(metaPath)) {
+          const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+          if (meta?.pid) realPid = meta.pid;
+        }
+      } catch {
+        // fallback to spawned pid
+      }
+      return { started: true, pid: realPid, socketPath: targetSock };
+    }
+    if (exitedEarly) {
+      // Re-probe once in case a concurrent sibling won the lock and bound the socket!
+      if (await probeUnixSocket(targetSock, 400)) {
+        return { started: false, socketPath: targetSock };
+      }
+      throw new Error(`mcprouted exited prematurely (code ${exitCode}) before listening on ${targetSock}`);
     }
     await new Promise((r) => setTimeout(r, 80));
   }
@@ -60,42 +89,119 @@ export async function ensureDaemonRunning({
 }
 
 export class DaemonIpcClient {
-  constructor({ socketPath, adminToken = null, onNotification = null } = {}) {
-    this.socketPath = socketPath || getDefaultDaemonPaths().socketPath;
+  constructor({ socketPath, adminToken = null, onNotification = null, ensureAlive = null, onReconnect = null } = {}) {
+    this.socketPath = expandHome(socketPath || getDefaultDaemonPaths().socketPath);
     this.adminToken = adminToken;
     this.onNotification = onNotification;
+    this.ensureAlive = ensureAlive;
+    this.onReconnect = onReconnect;
     this._socket = null;
+    this._connectPromise = null;
+    this._decoder = new StringDecoder("utf8");
     this._buffer = "";
+    this._bufferBytes = 0;
     this._nextId = 1;
     this._pending = new Map();
     this._closed = false;
+    this._hasConnectedOnce = false;
+    this._reconnectTimer = null;
+    this._reconnectDelayMs = 250;
   }
 
-  async connect() {
+  _scheduleReconnect() {
+    if (this._closed || this._reconnectTimer || !this.onReconnect) return;
+    const delay = this._reconnectDelayMs;
+    this._reconnectDelayMs = Math.min(5000, this._reconnectDelayMs * 2);
+    this._reconnectTimer = setTimeout(async () => {
+      this._reconnectTimer = null;
+      if (this._closed) return;
+      try {
+        await this.connect();
+      } catch {
+        this._scheduleReconnect();
+      }
+    }, delay);
+    this._reconnectTimer.unref?.();
+  }
+
+  async connect({ timeoutMs = 5000 } = {}) {
+    if (this._closed) throw new Error("DaemonIpcClient is closed.");
     if (this._socket && !this._socket.destroyed) return;
-    await new Promise((resolve, reject) => {
-      const sock = net.createConnection(this.socketPath);
-      const onErr = (err) => {
-        sock.destroy();
-        reject(err);
-      };
-      sock.once("error", onErr);
-      sock.once("connect", () => {
-        sock.off("error", onErr);
-        this._socket = sock;
-        this._attachListeners(sock);
-        resolve();
+    if (this._connectPromise) return this._connectPromise;
+
+    const doDial = () =>
+      new Promise((resolve, reject) => {
+        const sock = net.createConnection(this.socketPath);
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          sock.destroy();
+          reject(new Error(`Connect to mcprouted timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        timer.unref?.();
+
+        const onErr = (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          sock.destroy();
+          reject(err);
+        };
+        sock.once("error", onErr);
+        sock.once("connect", () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          sock.off("error", onErr);
+          this._socket = sock;
+          this._buffer = "";
+          this._bufferBytes = 0;
+          this._decoder = new StringDecoder("utf8");
+          this._reconnectDelayMs = 250;
+          this._attachListeners(sock);
+          resolve();
+        });
       });
+
+    this._connectPromise = (async () => {
+      try {
+        await doDial();
+      } catch (err) {
+        if (this.ensureAlive && (err?.code === "ENOENT" || err?.code === "ECONNREFUSED")) {
+          await this.ensureAlive();
+          await doDial();
+        } else {
+          throw err;
+        }
+      }
+      const wasReconnect = this._hasConnectedOnce;
+      this._hasConnectedOnce = true;
+      if (wasReconnect && this.onReconnect) {
+        Promise.resolve(this.onReconnect()).catch(() => {});
+      }
+    })().finally(() => {
+      this._connectPromise = null;
     });
+
+    return this._connectPromise;
   }
 
   _attachListeners(sock) {
     sock.on("data", (chunk) => {
-      this._buffer += chunk.toString("utf8");
+      if (this._socket !== sock) return;
+      this._bufferBytes += chunk.length;
+      if (this._bufferBytes > MAX_CLIENT_BUFFER_BYTES) {
+        sock.destroy(new Error("IPC response frame exceeded max buffer size"));
+        return;
+      }
+      this._buffer += this._decoder.write(chunk);
+
       let nl = this._buffer.indexOf("\n");
       while (nl !== -1) {
         const line = this._buffer.slice(0, nl).trim();
         this._buffer = this._buffer.slice(nl + 1);
+        this._bufferBytes = Buffer.byteLength(this._buffer, "utf8");
         nl = this._buffer.indexOf("\n");
         if (!line) continue;
         try {
@@ -120,11 +226,18 @@ export class DaemonIpcClient {
     });
 
     const failAll = (reason) => {
+      if (this._socket !== sock) return;
       this._socket = null;
+      this._buffer = "";
+      this._bufferBytes = 0;
+      this._decoder = new StringDecoder("utf8");
       for (const [id, waiter] of this._pending.entries()) {
         clearTimeout(waiter.timer);
         waiter.reject(new Error(reason));
         this._pending.delete(id);
+      }
+      if (!this._closed) {
+        this._scheduleReconnect();
       }
     };
     sock.on("close", () => failAll("Disconnected from mcprouted daemon"));
@@ -132,6 +245,7 @@ export class DaemonIpcClient {
   }
 
   async call(method, params = {}, { timeoutMs = 120_000, useAdminToken = false } = {}) {
+    if (this._closed) throw new Error("DaemonIpcClient is closed.");
     if (!this._socket || this._socket.destroyed) {
       await this.connect();
     }
@@ -158,51 +272,61 @@ export class DaemonIpcClient {
       timer.unref?.();
 
       this._pending.set(id, { resolve, reject, timer });
-      const frame = JSON.stringify({
-        id,
-        method,
-        params,
-        ...(tokenToSend ? { adminToken: tokenToSend } : {}),
-      });
-      this._socket.write(`${frame}\n`);
+      try {
+        const frame = JSON.stringify({
+          id,
+          method,
+          params,
+          ...(tokenToSend ? { adminToken: tokenToSend } : {}),
+        });
+        this._socket.write(`${frame}\n`);
+      } catch (err) {
+        clearTimeout(timer);
+        this._pending.delete(id);
+        reject(err);
+      }
     });
   }
 
   close() {
     this._closed = true;
-    if (this._socket) {
-      this._socket.destroy();
-      this._socket = null;
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+    const sock = this._socket;
+    this._socket = null;
+    for (const [id, waiter] of this._pending.entries()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error("DaemonIpcClient closed"));
+      this._pending.delete(id);
+    }
+    if (sock) {
+      sock.destroy();
     }
   }
 }
 
 /**
  * Thin MCP Server Bridge: connects any AI client (Antigravity, Claude Code, Codex, Cursor)
- * to the single shared `mcprouted` daemon, mirroring the 8 meta-tools AND dynamically
- * mirroring live pinned tools pushed from the daemon!
+ * to the single shared `mcprouted` daemon using shared META_TOOL_DEFS, auto-reconnecting
+ * and re-syncing live pinned tools on daemon restart.
  */
-export async function createBridgeServer({ socketPath }) {
+export async function createBridgeServer({ socketPath, ensureAlive = null }) {
   const server = new McpServer({
     name: "mcp-router-bridge",
     version: "2.0.0",
   });
 
-  const mirroredPins = new Map(); // exposedName -> { server, tool, handle }
+  const mirroredPins = new Map(); // exposedName -> { server, tool, signature, handle }
 
-  const ipc = new DaemonIpcClient({
-    socketPath,
-    onNotification: (msg) => {
-      if (msg.notification === "pins_changed" && Array.isArray(msg.pinned)) {
-        syncMirroredPins(msg.pinned);
-      }
-    },
-  });
-
+  let ipc;
   function syncMirroredPins(pinList = []) {
     const desired = new Map(pinList.map((p) => [p.exposedName, p]));
     for (const [exposedName, entry] of [...mirroredPins.entries()]) {
-      if (!desired.has(exposedName)) {
+      const next = desired.get(exposedName);
+      const nextSig = next ? JSON.stringify({ d: next.description, s: next.inputSchema, a: next.annotations }) : null;
+      if (!next || nextSig !== entry.signature) {
         try {
           entry.handle.remove();
         } catch {
@@ -213,220 +337,100 @@ export async function createBridgeServer({ socketPath }) {
     }
     for (const [exposedName, p] of desired.entries()) {
       if (mirroredPins.has(exposedName)) continue;
-      const zodShape = jsonSchemaToZodShape(p.inputSchema);
-      const handle = server.registerTool(
-        exposedName,
-        {
-          description: `[Pinned ${p.server}/${p.tool}] ${summarizeText(p.description || "", 200)}`,
-          inputSchema: z.object(zodShape).passthrough(),
-          ...(p.annotations ? { annotations: p.annotations } : {}),
-        },
-        async (args) => ipc.call("call_tool", { server: p.server, tool: p.tool, arguments: args || {} })
-      );
-      mirroredPins.set(exposedName, { server: p.server, tool: p.tool, handle });
+      try {
+        const sig = JSON.stringify({ d: p.description, s: p.inputSchema, a: p.annotations });
+        const zodShape = jsonSchemaToZodShape(p.inputSchema);
+        const handle = server.registerTool(
+          exposedName,
+          {
+            description: `[Pinned ${p.server}/${p.tool}] ${summarizeText(p.description || "", 200)}`,
+            inputSchema: z.object(zodShape).passthrough(),
+            ...(p.annotations ? { annotations: p.annotations } : {}),
+          },
+          async (args) => {
+            try {
+              return await ipc.call("call_tool", { server: p.server, tool: p.tool, arguments: args || {} });
+            } catch (err) {
+              return jsonResult(
+                { error: "DAEMON_IPC_ERROR", message: scrubSecretValues(err?.message || String(err)) },
+                true
+              );
+            }
+          }
+        );
+        mirroredPins.set(exposedName, { server: p.server, tool: p.tool, signature: sig, handle });
+      } catch {
+        // Isolate malformed pin schemas so remaining pins still sync
+      }
     }
   }
 
-  // Register the exact same 8 meta-tools proxied to mcprouted
-  server.registerTool(
-    "router_list_servers",
-    {
-      description: "List backend MCP servers, states, active profile, pinned tools, and token savings (via shared daemon).",
-      inputSchema: { includeDisabled: z.boolean().optional() },
+  ipc = new DaemonIpcClient({
+    socketPath,
+    ensureAlive,
+    onNotification: (msg) => {
+      if (msg.notification === "pins_changed" && Array.isArray(msg.pinned)) {
+        syncMirroredPins(msg.pinned);
+      }
     },
-    async (params) => jsonResult(await ipc.call("list_servers", params))
-  );
+    onReconnect: async () => {
+      const latest = await ipc.call("list_pinned");
+      syncMirroredPins(latest?.pinned || []);
+    },
+  });
 
-  server.registerTool(
-    "router_search_tools",
-    {
-      description: "Search backend MCP tools using hybrid BM25 + EN/VI synonyms + semantic ranking (via shared daemon).",
-      inputSchema: {
-        query: z.string().optional(),
-        server: z.string().optional(),
-        limit: z.number().int().min(1).max(25).optional(),
-        includeSchema: z.boolean().optional(),
-        topSchemas: z.number().int().min(1).max(5).optional(),
-        includeSkills: z.boolean().optional(),
-        autoProbe: z.boolean().optional(),
-        mode: z.enum(["hybrid", "bm25"]).optional(),
-      },
-    },
-    async (params) => jsonResult(await ipc.call("search_tools", params))
-  );
-
-  server.registerTool(
-    "router_describe_tool",
-    {
-      description: "Fetch full inputSchema and annotations for 1-5 backend tools (via shared daemon).",
-      inputSchema: {
-        tools: z.array(z.object({ server: z.string(), tool: z.string() })).min(1).max(5),
-        wakeIfMissing: z.boolean().optional(),
-      },
-    },
-    async (params) => {
-      const res = await ipc.call("describe_tools", params);
+  const safeJsonRpc = async (method, params) => {
+    try {
+      const res = await ipc.call(method, params);
       if (res?._isError) {
         const { _isError, ...clean } = res;
         return jsonResult(clean, true);
       }
-      return jsonResult(res);
-    }
-  );
-
-  server.registerTool(
-    "router_call_tool",
-    {
-      description: "Invoke a backend MCP tool through the shared daemon (Guardrails 2.0, validation, firewall, audit).",
-      inputSchema: {
-        server: z.string(),
-        tool: z.string(),
-        arguments: z.record(z.any()).optional(),
-        rawOutput: z.boolean().optional(),
-        maxOutputChars: z.number().int().min(500).max(200000).optional(),
-        bypassCache: z.boolean().optional(),
-      },
-    },
-    async (params) => ipc.call("call_tool", params)
-  );
-
-  server.registerTool(
-    "router_batch_call",
-    {
-      description: "Execute parallel/sequential batch calls or named workflow macros (via shared daemon).",
-      inputSchema: {
-        macro: z.string().optional(),
-        inputs: z.record(z.any()).optional(),
-        mode: z.enum(["parallel", "sequential"]).optional(),
-        stopOnError: z.boolean().optional(),
-        steps: z
-          .array(
-            z.object({
-              id: z.string().optional(),
-              server: z.string(),
-              tool: z.string(),
-              arguments: z.record(z.any()).optional(),
-              rawOutput: z.boolean().optional(),
-              maxOutputChars: z.number().int().min(500).max(200000).optional(),
-              bypassCache: z.boolean().optional(),
-            })
-          )
-          .min(1)
-          .max(20)
-          .optional(),
-      },
-    },
-    async (params) => {
-      const res = await ipc.call("batch_call", params);
-      return jsonResult(res, Boolean(res?.error || res?.hasErrors));
-    }
-  );
-
-  server.registerTool(
-    "router_manage_server",
-    {
-      description: "Control backend lifecycle, profiles, pins, resources, prompts, and metrics (via shared daemon).",
-      inputSchema: {
-        action: z.enum([
-          "status",
-          "wake",
-          "sleep",
-          "refresh_catalog",
-          "sync_discovered",
-          "probe_missing",
-          "unregister",
-          "set_profile",
-          "list_profiles",
-          "pin_tool",
-          "unpin_tool",
-          "list_resources",
-          "read_resource",
-          "list_prompts",
-          "get_prompt",
-          "metrics",
-          "clear_cache",
-          "stderr_tail",
-        ]),
-        server: z.string().optional(),
-        live: z.boolean().optional(),
-        profile: z.string().optional(),
-        prewarm: z.boolean().optional(),
-        persist: z.boolean().optional(),
-        tool: z.string().optional(),
-        uri: z.string().optional(),
-        promptName: z.string().optional(),
-        promptArgs: z.record(z.string()).optional(),
-      },
-    },
-    async (params) => {
-      try {
-        const res = await ipc.call("manage_server", params);
-        if (res?._isError) {
-          const { _isError, ...clean } = res;
-          return jsonResult(clean, true);
-        }
-        return jsonResult(res);
-      } catch (err) {
-        return jsonResult({ error: err?.message || String(err) }, true);
-      }
-    }
-  );
-
-  server.registerTool(
-    "router_register_server",
-    {
-      description: "Register or update a backend MCP server in the shared daemon.",
-      inputSchema: {
-        id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
-        transport: z.enum(["stdio", "http", "sse"]),
-        command: z.string().optional(),
-        args: z.array(z.string()).optional(),
-        cwd: z.string().optional(),
-        env: z.record(z.string()).optional(),
-        url: z.string().optional(),
-        headers: z.record(z.string()).optional(),
-        enabled: z.boolean().optional(),
-        idleTimeoutSec: z.number().min(0).max(86400).optional(),
-        memoizeTtlSec: z.number().min(0).max(3600).optional(),
-        description: z.string(),
-        tags: z.array(z.string()).optional(),
-        policy: z.record(z.any()).optional(),
-        probeAndSleep: z.boolean().optional(),
-      },
-    },
-    async (params) => {
-      try {
-        const res = await ipc.call("register_server", params);
-        if (res?._isError) {
-          const { _isError, ...clean } = res;
-          return jsonResult(clean, true);
-        }
-        return jsonResult(res);
-      } catch (err) {
-        return jsonResult({ error: err?.message || String(err) }, true);
-      }
-    }
-  );
-
-  server.registerTool(
-    "router_search_skills",
-    {
-      description: "Search SKILL.md runbooks or read a specific section/TOC (via shared daemon).",
-      inputSchema: {
-        query: z.string().optional(),
-        filter: z.enum(["all", "disabled-plugins", "plugins", "library"]).optional(),
-        limit: z.number().int().min(1).max(25).optional(),
-        refresh: z.boolean().optional(),
-        includeToc: z.boolean().optional(),
-        readSkill: z.string().optional(),
-        section: z.string().optional(),
-        tocOnly: z.boolean().optional(),
-      },
-    },
-    async (params) => {
-      const res = await ipc.call("search_skills", params);
       return jsonResult(res, Boolean(res?.error));
+    } catch (err) {
+      return jsonResult(
+        {
+          error: "DAEMON_IPC_ERROR",
+          message: scrubSecretValues(err?.message || String(err)),
+          hint: "Check `mcproute daemon status` or restart `mcprouted`.",
+        },
+        true
+      );
     }
+  };
+
+  server.registerTool("router_list_servers", META_TOOL_DEFS.router_list_servers, (params) =>
+    safeJsonRpc("list_servers", params)
+  );
+  server.registerTool("router_search_tools", META_TOOL_DEFS.router_search_tools, (params) =>
+    safeJsonRpc("search_tools", params)
+  );
+  server.registerTool("router_describe_tool", META_TOOL_DEFS.router_describe_tool, (params) =>
+    safeJsonRpc("describe_tools", params)
+  );
+  server.registerTool("router_call_tool", META_TOOL_DEFS.router_call_tool, async (params) => {
+    try {
+      return await ipc.call("call_tool", params);
+    } catch (err) {
+      return jsonResult({ error: "DAEMON_IPC_ERROR", message: scrubSecretValues(err?.message || String(err)) }, true);
+    }
+  });
+  server.registerTool("router_batch_call", META_TOOL_DEFS.router_batch_call, async (params) => {
+    try {
+      // daemon `batch_call` returns a Context-Firewalled MCP CallToolResult directly!
+      return await ipc.call("batch_call", params);
+    } catch (err) {
+      return jsonResult({ error: "DAEMON_IPC_ERROR", message: scrubSecretValues(err?.message || String(err)) }, true);
+    }
+  });
+  server.registerTool("router_manage_server", META_TOOL_DEFS.router_manage_server, (params) =>
+    safeJsonRpc("manage_server", params)
+  );
+  server.registerTool("router_register_server", META_TOOL_DEFS.router_register_server, (params) =>
+    safeJsonRpc("register_server", params)
+  );
+  server.registerTool("router_search_skills", META_TOOL_DEFS.router_search_skills, (params) =>
+    safeJsonRpc("search_skills", params)
   );
 
   await ipc.connect();

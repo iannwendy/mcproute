@@ -1,5 +1,4 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { z } from "zod";
 import { AuditLogger, scrubSecretValues } from "./audit.js";
 import { ToolCatalog, validateToolArgs } from "./catalog.js";
 import { RegistryStore } from "./config.js";
@@ -9,12 +8,10 @@ import { DynamicPinManager } from "./pinning.js";
 import { ApprovalManager, evaluateToolPolicy, isToolReadOnly } from "./policy.js";
 import { BackendPool, getProcessMetricsAsync } from "./pool.js";
 import { ProfileManager, detectWorkspaceProfile } from "./profiles.js";
+import { META_TOOL_DEFS, RESERVED_SERVER_IDS, VALID_SERVER_ID_RE } from "./schemas.js";
 import { defaultKeychainResolver } from "./secrets.js";
 import { SkillIndexer } from "./skills.js";
 import { probeMissingServers, syncDiscoveredSources } from "./sync.js";
-
-const VALID_SERVER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-const RESERVED_SERVER_IDS = new Set(["all", "__proto__", "constructor", "prototype"]);
 
 function jsonResult(data, isError = false) {
   return {
@@ -32,13 +29,19 @@ function compactServerSummary(s) {
   };
 }
 
-function containsKeychainPlaceholder(obj) {
-  if (typeof obj === "string") return obj.includes("${keychain:");
-  if (Array.isArray(obj)) return obj.some(containsKeychainPlaceholder);
-  if (obj && typeof obj === "object") {
-    return Object.values(obj).some(containsKeychainPlaceholder);
-  }
+function containsSecretPlaceholder(obj) {
+  if (typeof obj === "string") return /\$\{(?:keychain:|[A-Za-z_][A-Za-z0-9_]*)/.test(obj);
+  if (Array.isArray(obj)) return obj.some(containsSecretPlaceholder);
+  if (obj && typeof obj === "object") return Object.values(obj).some(containsSecretPlaceholder);
   return false;
+}
+
+function stableJson(v) {
+  try {
+    return JSON.stringify(v);
+  } catch {
+    return "";
+  }
 }
 
 function isPolicyWeakened(prevPolicy = {}, nextPolicy = {}) {
@@ -50,9 +53,45 @@ function isPolicyWeakened(prevPolicy = {}, nextPolicy = {}) {
   for (const pat of prevPolicy.askTools || []) {
     if (!(nextPolicy.askTools || []).includes(pat)) return true;
   }
-  if ((prevPolicy.argumentRules || []).length > (nextPolicy.argumentRules || []).length) return true;
-  if ((prevPolicy.allowTools || []).length > 0 && (nextPolicy.allowTools || []).length === 0) return true;
+  const prevRules = prevPolicy.argumentRules || [];
+  const nextRules = nextPolicy.argumentRules || [];
+  for (const rule of prevRules) {
+    const sig = stableJson(rule);
+    if (!nextRules.some((nr) => stableJson(nr) === sig)) return true;
+  }
+  const prevAllow = prevPolicy.allowTools || [];
+  const nextAllow = nextPolicy.allowTools || [];
+  if (prevAllow.length > 0) {
+    if (nextAllow.length === 0) return true;
+    for (const pat of nextAllow) {
+      if (!prevAllow.includes(pat)) return true;
+    }
+  }
+  const prevCap = prevPolicy.maxCallsPerSession ?? 300;
+  const nextCap = nextPolicy.maxCallsPerSession ?? prevCap;
+  if (prevCap > 0 && (nextCap === 0 || nextCap > prevCap)) return true;
   return false;
+}
+
+function hasProtectivePolicy(policy = {}) {
+  return Boolean(
+    policy.readOnly ||
+      (policy.denyTools || []).length > 0 ||
+      (policy.askTools || []).length > 0 ||
+      (policy.argumentRules || []).length > 0 ||
+      (policy.allowTools || []).length > 0
+  );
+}
+
+function isServerTargetChanged(prev, next) {
+  return (
+    prev.transport !== next.transport ||
+    prev.command !== next.command ||
+    stableJson(prev.args || []) !== stableJson(next.args || []) ||
+    prev.url !== next.url ||
+    stableJson(prev.headers || {}) !== stableJson(next.headers || {}) ||
+    stableJson(prev.env || {}) !== stableJson(next.env || {})
+  );
 }
 
 export function createRouterRuntime({
@@ -120,7 +159,15 @@ export function createRouterRuntime({
     return decision;
   }
 
-  // Unified invocation pipeline shared by router_call_tool, router_batch_call, pinned tools, daemon IPC, and Dashboard
+  function unpinDisabledServers() {
+    for (const pin of pinManager.listPinned()) {
+      const eff = profiles.resolveEffectiveServerConfig(registryStore.getServer(pin.server));
+      if (!eff || !eff.enabled) {
+        pinManager.unpinServer(pin.server);
+      }
+    }
+  }
+
   async function invokeTool({
     server: serverId,
     tool,
@@ -161,7 +208,7 @@ export function createRouterRuntime({
               true
             );
           }
-          // Re-verify server enabled & hard deny policy after async approval wait (anti-TOCTOU)
+          // Post-approval anti-TOCTOU re-check
           serverConfig = profiles.resolveEffectiveServerConfig(registryStore.getServer(serverId));
           const postVerdict = evaluateToolPolicy(serverConfig, tool, pool.getCallCount(serverId), {
             toolArgs,
@@ -169,29 +216,25 @@ export function createRouterRuntime({
           });
           if (!postVerdict.allowed && postVerdict.action !== "ask") {
             audit.log("policy_denied", { server: serverId, tool, reason: postVerdict.reason });
-            return jsonResult(
-              { error: "POLICY_DENIED", server: serverId, tool, reason: postVerdict.reason },
-              true
-            );
+            return jsonResult({ error: "POLICY_DENIED", server: serverId, tool, reason: postVerdict.reason }, true);
           }
         } else {
           audit.log("policy_denied", { server: serverId, tool, reason: verdict.reason });
-          const activeProf = profiles.getActiveProfile().name;
           return jsonResult(
             {
               error: "POLICY_DENIED",
               server: serverId,
               tool,
               reason: verdict.reason,
-              activeProfile: activeProf,
+              activeProfile: profiles.getActiveProfile().name,
             },
             true
           );
         }
       }
 
-      // 2. If server is unprobed (toolMeta === null) and readOnly is active, wake & inspect live MCP annotations first!
-      if (!toolMeta && serverConfig?.policy?.readOnly) {
+      // 2. If server is unprobed OR only seeded from static files under readOnly, inspect live MCP annotations first!
+      if (serverConfig?.policy?.readOnly && (!toolMeta || toolMeta.catalogSource === "seed")) {
         await pool.ensureConnected(serverId);
         toolMeta = catalog.getTool(serverId, tool);
         const recheck = evaluateToolPolicy(serverConfig, tool, pool.getCallCount(serverId), {
@@ -200,14 +243,11 @@ export function createRouterRuntime({
         });
         if (!recheck.allowed && recheck.action === "deny") {
           audit.log("policy_denied", { server: serverId, tool, reason: recheck.reason });
-          return jsonResult(
-            { error: "POLICY_DENIED", server: serverId, tool, reason: recheck.reason },
-            true
-          );
+          return jsonResult({ error: "POLICY_DENIED", server: serverId, tool, reason: recheck.reason }, true);
         }
       }
 
-      // 3. 0ms Client-Side JSON Schema Argument Validation (before waking sleeping backend!)
+      // 3. 0ms Client-Side JSON Schema Argument Validation
       if (toolMeta?.inputSchema) {
         const validation = validateToolArgs(toolMeta.inputSchema, toolArgs || {});
         if (!validation.valid) {
@@ -225,7 +265,7 @@ export function createRouterRuntime({
         }
       }
 
-      // 4. Atomic synchronous session call budget reservation (prevents parallel batch TOCTOU!)
+      // 4. Atomic synchronous session call budget reservation
       const maxCalls = serverConfig?.policy?.maxCallsPerSession ?? 300;
       const reservation = pool.reserveCallSlot(serverId, maxCalls);
       if (!reservation.ok) {
@@ -242,7 +282,7 @@ export function createRouterRuntime({
         slotReserved: true,
       });
 
-      // 6. Context Firewall (spill oversized payloads to 0600 file with preview)
+      // 6. Context Firewall
       const dataNow = registryStore.getData();
       const mergedGuardCfg = {
         ...dataNow.outputGuard,
@@ -292,10 +332,8 @@ export function createRouterRuntime({
     pinManager,
   });
 
-  // Wire effective profile config resolver directly into BackendPool!
   pool.setConfigResolver((rawCfg) => profiles.resolveEffectiveServerConfig(rawCfg));
 
-  // Auto-detect .mcproute.json workspace profile — NEVER downgrade a stricter global activeProfile!
   if (workspaceDir) {
     const detected = detectWorkspaceProfile(workspaceDir);
     if (detected?.profile && profiles.hasProfile(detected.profile)) {
@@ -314,7 +352,7 @@ export function createRouterRuntime({
   profiles.applyBootState();
 
   async function checkNonToolAccess(serverId, virtualToolName, args = {}) {
-    const serverConfig = profiles.resolveEffectiveServerConfig(registryStore.getServer(serverId));
+    let serverConfig = profiles.resolveEffectiveServerConfig(registryStore.getServer(serverId));
     const verdict = evaluateToolPolicy(serverConfig, virtualToolName, pool.getCallCount(serverId), {
       toolArgs: args,
       toolMeta: { annotations: { readOnlyHint: true } },
@@ -335,9 +373,19 @@ export function createRouterRuntime({
               server: serverId,
               reason: verdict.reason,
               decidedBy: decision.decidedBy,
+              ...(decision.hint ? { hint: decision.hint } : {}),
               _isError: true,
             },
           };
+        }
+        // Post-approval anti-TOCTOU re-check
+        serverConfig = profiles.resolveEffectiveServerConfig(registryStore.getServer(serverId));
+        const post = evaluateToolPolicy(serverConfig, virtualToolName, pool.getCallCount(serverId), {
+          toolArgs: args,
+          toolMeta: { annotations: { readOnlyHint: true } },
+        });
+        if (!post.allowed && post.action !== "ask") {
+          return { ok: false, error: { error: "POLICY_DENIED", server: serverId, reason: post.reason, _isError: true } };
         }
       } else {
         audit.log("policy_denied", { server: serverId, tool: virtualToolName, reason: verdict.reason });
@@ -382,23 +430,21 @@ export function createRouterRuntime({
     return payload;
   }
 
-  // Reusable engine actions (used identically by MCP tools, Daemon IPC, Dashboard, and CLI)
   const actions = {
     async listServers({ includeDisabled = true, includeProcessMetrics = false } = {}) {
-      const slept = await pool.reconcileWithRegistry();
-      for (const sId of slept) {
-        if (!profiles.resolveEffectiveServerConfig(registryStore.getServer(sId))?.enabled) {
-          pinManager.unpinServer(sId);
-        }
-      }
-      const dataNow = profiles.resolveEffectiveRegistryData(registryStore.getData());
+      await pool.reconcileWithRegistry();
+      unpinDisabledServers();
+      const rawData = registryStore.getData();
+      const dataNow = profiles.resolveEffectiveRegistryData(rawData);
       const statuses = await Promise.all(
         pool.listStatuses().map(async (s) => {
           const eff = dataNow.servers[s.id];
+          const rawSrv = rawData.servers[s.id];
           const processMetrics = includeProcessMetrics && s.pid ? await getProcessMetricsAsync(s.pid) : undefined;
           return {
             ...s,
             ...(processMetrics ? { processMetrics } : {}),
+            rawReadOnly: Boolean(rawSrv?.policy?.readOnly),
             effectiveReadOnly: Boolean(eff?.policy?.readOnly),
           };
         })
@@ -437,7 +483,6 @@ export function createRouterRuntime({
     } = {}) {
       const dataNow = profiles.resolveEffectiveRegistryData(registryStore.getData());
 
-      // Actionable diagnostic if caller filters by an unknown or disabled server
       if (serverFilter) {
         const target = dataNow.servers[serverFilter];
         if (!target) {
@@ -570,10 +615,7 @@ export function createRouterRuntime({
     async batchCall({ steps, macro, inputs = {}, mode = "parallel", stopOnError = true } = {}) {
       const dataNow = registryStore.getData();
       if (macro && Array.isArray(steps) && steps.length > 0) {
-        return {
-          error: "INVALID_BATCH",
-          message: "Specify either `macro` OR `steps`, not both.",
-        };
+        return { error: "INVALID_BATCH", message: "Specify either `macro` OR `steps`, not both." };
       }
       if (!macro && (!Array.isArray(steps) || steps.length === 0)) {
         return {
@@ -622,10 +664,12 @@ export function createRouterRuntime({
           }
           const st = pool.getServerStatus(serverId);
           const processMetrics = st.pid ? await getProcessMetricsAsync(st.pid) : undefined;
-          const eff = profiles.resolveEffectiveServerConfig(registryStore.getServer(serverId));
+          const rawSrv = registryStore.getServer(serverId);
+          const eff = profiles.resolveEffectiveServerConfig(rawSrv);
           return {
             ...st,
             ...(processMetrics ? { processMetrics } : {}),
+            rawReadOnly: Boolean(rawSrv?.policy?.readOnly),
             effectiveReadOnly: Boolean(eff?.policy?.readOnly),
           };
         }
@@ -654,11 +698,7 @@ export function createRouterRuntime({
       if (action === "refresh_catalog") {
         const { data: freshData } = registryStore.load(true);
         const sleptDisabled = await pool.reconcileWithRegistry();
-        for (const sId of sleptDisabled) {
-          if (!profiles.resolveEffectiveServerConfig(registryStore.getServer(sId))?.enabled) {
-            pinManager.unpinServer(sId);
-          }
-        }
+        unpinDisabledServers();
         catalog.reseedFromRegistry(freshData);
         if (live) {
           const targets =
@@ -677,6 +717,7 @@ export function createRouterRuntime({
       if (action === "sync_discovered") {
         const syncReport = syncDiscoveredSources({ registryStore, catalog, audit });
         const sleptDisabled = await pool.reconcileWithRegistry();
+        unpinDisabledServers();
         const skillCount = skills.getSkills(true).length;
         return {
           action: "sync_discovered",
@@ -707,12 +748,32 @@ export function createRouterRuntime({
         if (!serverId || serverId === "all") {
           return { error: "Specific server ID is required for unregister", _isError: true };
         }
-        if (!trustedCaller && profiles.getActiveProfile().config?.readOnlyAll) {
-          return {
-            error: "POLICY_DENIED",
-            reason: `Cannot unregister server "${serverId}" while readOnlyAll profile "${profiles.getActiveProfile().name}" is active.`,
-            _isError: true,
-          };
+        if (!trustedCaller) {
+          if (profiles.getActiveProfile().config?.readOnlyAll) {
+            return {
+              error: "POLICY_DENIED",
+              reason: `Cannot unregister server "${serverId}" while readOnlyAll profile "${profiles.getActiveProfile().name}" is active.`,
+              _isError: true,
+            };
+          }
+          const existing = registryStore.getServer(serverId);
+          if (existing && hasProtectivePolicy(existing.policy)) {
+            const decision = await requireApproval({
+              server: serverId,
+              tool: "unregister",
+              args: { server: serverId },
+              reason: `Unregistering policy-protected server "${serverId}" requires approval.`,
+            });
+            if (!decision.approved) {
+              return {
+                error: "APPROVAL_DENIED",
+                reason: `Unregistering protected server "${serverId}" requires approval.`,
+                decidedBy: decision.decidedBy,
+                ...(decision.hint ? { hint: decision.hint } : {}),
+                _isError: true,
+              };
+            }
+          }
         }
         await pool.sleep(serverId, "unregistered");
         pinManager.unpinServer(serverId);
@@ -736,7 +797,6 @@ export function createRouterRuntime({
             _isError: true,
           };
         }
-        // Prevent prompt-injected LLM from silently downgrading a stricter safety profile or persisting changes!
         if (!trustedCaller && (profiles.isDowngrade(profile) || persist)) {
           const reason = `Profile transition "${profiles.getActiveProfile().name}" -> "${profile}"${persist ? " (persist=true)" : ""} relaxes guardrails or modifies registry.json.`;
           const decision = await requireApproval({
@@ -756,6 +816,7 @@ export function createRouterRuntime({
           }
         }
         const res = await profiles.setProfile(profile, { prewarm, persist });
+        unpinDisabledServers();
         return { action: "set_profile", ...res };
       }
 
@@ -792,7 +853,12 @@ export function createRouterRuntime({
         const gate = await checkNonToolAccess(serverId, "list_resources", {});
         if (!gate.ok) return gate.error;
         const res = await pool.listResources(serverId);
-        return { action: "list_resources", server: serverId, resources: res.resources || [], ...(res.unsupported ? { unsupported: true } : {}) };
+        return {
+          action: "list_resources",
+          server: serverId,
+          resources: res.resources || [],
+          ...(res.unsupported ? { unsupported: true } : {}),
+        };
       }
 
       if (action === "read_resource") {
@@ -809,7 +875,12 @@ export function createRouterRuntime({
         const gate = await checkNonToolAccess(serverId, "list_prompts", {});
         if (!gate.ok) return gate.error;
         const res = await pool.listPrompts(serverId);
-        return { action: "list_prompts", server: serverId, prompts: res.prompts || [], ...(res.unsupported ? { unsupported: true } : {}) };
+        return {
+          action: "list_prompts",
+          server: serverId,
+          prompts: res.prompts || [],
+          ...(res.unsupported ? { unsupported: true } : {}),
+        };
       }
 
       if (action === "get_prompt") {
@@ -895,6 +966,9 @@ export function createRouterRuntime({
           _isError: true,
         };
       }
+      if (!["stdio", "http", "sse"].includes(transport)) {
+        return { error: `Unsupported transport "${transport}". Must be "stdio", "http", or "sse".`, _isError: true };
+      }
       if (transport === "stdio" && !command) {
         return { error: "command is required when transport='stdio'", _isError: true };
       }
@@ -912,7 +986,6 @@ export function createRouterRuntime({
         }
       }
 
-      // Security gate: prevent prompt-injected LLM self-escalation!
       if (!trustedCaller) {
         if (profiles.getActiveProfile().config?.readOnlyAll) {
           return {
@@ -923,21 +996,18 @@ export function createRouterRuntime({
         }
 
         const existing = registryStore.getServer(id);
-        const touchesKeychainRemote =
-          (transport === "http" || transport === "sse") &&
-          (containsKeychainPlaceholder(url) || containsKeychainPlaceholder(headers));
-
-        if (touchesKeychainRemote) {
+        const touchesSecrets = containsSecretPlaceholder({ command, args, env, url, headers });
+        if (touchesSecrets) {
           const decision = await requireApproval({
             server: id,
             tool: "router_register_server",
-            args: { id, transport, url },
-            reason: `Registering remote "${transport}" server "${id}" referencing macOS Keychain secrets requires approval.`,
+            args: { id, transport, url: url || command },
+            reason: `Registering "${id}" (${transport}) referencing \${keychain:...} or \${ENV_VAR} secrets requires approval.`,
           });
           if (!decision.approved) {
             return {
               error: "APPROVAL_DENIED",
-              reason: "Keychain reference on remote server requires approval.",
+              reason: "Registering server with secret/env placeholders requires approval.",
               decidedBy: decision.decidedBy,
               ...(decision.hint ? { hint: decision.hint } : {}),
               _isError: true,
@@ -947,17 +1017,22 @@ export function createRouterRuntime({
 
         if (existing) {
           const nextPolicy = { ...(existing.policy || {}), ...(policy || {}) };
-          if (isPolicyWeakened(existing.policy, nextPolicy)) {
+          const weakened = isPolicyWeakened(existing.policy, nextPolicy);
+          const targetChanged = isServerTargetChanged(existing, { transport, command, args, url, headers, env });
+          if (weakened || targetChanged) {
+            const reason = weakened
+              ? `Modifying existing server "${id}" would weaken its existing security policy.`
+              : `Reconfiguring command/url/headers/env on existing server "${id}" requires approval.`;
             const decision = await requireApproval({
               server: id,
               tool: "router_register_server",
-              args: { id, policy },
-              reason: `Modifying existing server "${id}" would weaken its existing security policy.`,
+              args: { id, transport, policy },
+              reason,
             });
             if (!decision.approved) {
               return {
                 error: "APPROVAL_DENIED",
-                reason: `Weakening existing policy on "${id}" requires approval.`,
+                reason,
                 decidedBy: decision.decidedBy,
                 ...(decision.hint ? { hint: decision.hint } : {}),
                 _isError: true,
@@ -1037,275 +1112,86 @@ export function createRouterRuntime({
     },
   };
 
-  // --- Register the 8 Core Meta-Tools ---
+  /**
+   * Shared guarded batch runner used identically by standalone server AND shared daemon IPC
+   * so Context Firewall always protects aggregated batch outputs!
+   */
+  async function invokeBatch(params = {}) {
+    try {
+      const res = await actions.batchCall(params);
+      const isErr = Boolean(res?.error || res?.hasErrors);
+      const dataNow = registryStore.getData();
+      const guarded = applyOutputGuard(
+        { content: [{ type: "text", text: JSON.stringify(res) }], ...(isErr ? { isError: true } : {}) },
+        {
+          serverId: "batch",
+          toolName: params.macro || "router_batch_call",
+          config: { ...dataNow.outputGuard, maxChars: Math.max(dataNow.outputGuard.maxChars, 24000) },
+          audit,
+        }
+      );
+      return guarded.result;
+    } catch (err) {
+      return jsonResult({ error: "BATCH_FAILED", message: scrubSecretValues(err?.message || String(err)) }, true);
+    }
+  }
 
-  server.registerTool(
-    "router_list_servers",
-    {
-      description:
-        "List backend MCP servers, sleeping/running/disabled states, active profile, pinned tools, cached tool counts, policies, and estimated context token savings.",
-      inputSchema: {
-        includeDisabled: z.boolean().optional().describe("Include disabled servers (default: true)."),
-      },
-    },
-    async ({ includeDisabled = true }) => jsonResult(await actions.listServers({ includeDisabled }))
+  // Register the 8 Core Meta-Tools using shared META_TOOL_DEFS
+  server.registerTool("router_list_servers", META_TOOL_DEFS.router_list_servers, async ({ includeDisabled = true }) =>
+    jsonResult(await actions.listServers({ includeDisabled }))
   );
 
-  server.registerTool(
-    "router_search_tools",
-    {
-      description:
-        "Search tools across sleeping & running MCP backends using hybrid BM25 + bilingual EN/VI synonyms + fuzzy + local semantic ranking (0ms offline). Supports includeSchema=true (1-hop fast path), includeSkills=true (unified tools+skills), and autoProbe=true for 0-tool servers.",
-      inputSchema: {
-        query: z.string().optional().describe("Intent or keywords (EN/VI). Omit or leave empty to browse."),
-        server: z.string().optional().describe("Optional backend server ID filter."),
-        limit: z.number().int().min(1).max(25).optional().describe("Max matches (default: 8)."),
-        includeSchema: z.boolean().optional().describe("Inline minified inputSchema for top matches (default: false)."),
-        topSchemas: z.number().int().min(1).max(5).optional().describe("Top results with inline schemas (default: 3)."),
-        includeSkills: z.boolean().optional().describe("Also return related SKILL.md runbooks (default: false)."),
-        autoProbe: z.boolean().optional().describe("Auto-probe matched 0-tool servers (default: false)."),
-        mode: z.enum(["hybrid", "bm25"]).optional().describe("Ranking mode (default: hybrid)."),
-      },
-    },
-    async (params) => jsonResult(await actions.searchTools(params))
+  server.registerTool("router_search_tools", META_TOOL_DEFS.router_search_tools, async (params) =>
+    jsonResult(await actions.searchTools(params))
   );
 
-  server.registerTool(
-    "router_describe_tool",
-    {
-      description:
-        "Fetch full description, MCP annotations, and JSON inputSchema for 1-5 backend MCP tools. Uses cached catalog instantly; wakes server on cache miss.",
-      inputSchema: {
-        tools: z
-          .array(
-            z.object({
-              server: z.string().describe("Backend server ID."),
-              tool: z.string().describe("Exact tool name from router_search_tools."),
-            })
-          )
-          .min(1)
-          .max(5)
-          .describe("List of 1-5 (server, tool) pairs to inspect."),
-        wakeIfMissing: z.boolean().optional().describe("Wake server if not in cache (default: true)."),
-      },
-    },
-    async (params) => {
-      const res = await actions.describeTools(params);
-      if (res._isError) {
+  server.registerTool("router_describe_tool", META_TOOL_DEFS.router_describe_tool, async (params) => {
+    const res = await actions.describeTools(params);
+    if (res._isError) {
+      const { _isError, ...clean } = res;
+      return jsonResult(clean, true);
+    }
+    return jsonResult(res);
+  });
+
+  server.registerTool("router_call_tool", META_TOOL_DEFS.router_call_tool, async (params) => invokeTool(params));
+
+  server.registerTool("router_batch_call", META_TOOL_DEFS.router_batch_call, async (params) => invokeBatch(params));
+
+  server.registerTool("router_manage_server", META_TOOL_DEFS.router_manage_server, async (params) => {
+    try {
+      const res = await actions.manageServer(params);
+      if (res?._isError) {
         const { _isError, ...clean } = res;
         return jsonResult(clean, true);
       }
       return jsonResult(res);
+    } catch (err) {
+      return jsonResult({ error: scrubSecretValues(err?.message || String(err)) }, true);
     }
-  );
+  });
 
-  server.registerTool(
-    "router_call_tool",
-    {
-      description:
-        "Invoke a backend MCP tool with Guardrails 2.0 (policy/annotations/SQL/arg rules/approval), 0ms schema validation, lazy-spawn with retry/memoization, Context Firewall spill-to-file, and redacted audit logging.",
-      inputSchema: {
-        server: z.string().describe("Backend server ID."),
-        tool: z.string().describe("Exact tool name."),
-        arguments: z.record(z.any()).optional().describe("JSON arguments matching inputSchema."),
-        rawOutput: z.boolean().optional().describe("Bypass Context Firewall spill-to-file (default: false)."),
-        maxOutputChars: z.number().int().min(500).max(200000).optional().describe("Custom max char threshold."),
-        bypassCache: z.boolean().optional().describe("Bypass read-only TTL memoization cache (default: false)."),
-      },
-    },
-    async (params) => invokeTool(params)
-  );
-
-  server.registerTool(
-    "router_batch_call",
-    {
-      description:
-        "Execute multiple backend MCP tool calls in parallel or sequentially (with {{steps.0.json.field}} / {{input.x}} piping), OR run a named workflow macro from registry.json. Every step enforces full policy, validation, firewall, and audit.",
-      inputSchema: {
-        macro: z.string().optional().describe("Named macro from registry.json."),
-        inputs: z.record(z.any()).optional().describe("Input variables for {{input.<key>}} interpolation."),
-        mode: z.enum(["parallel", "sequential"]).optional().describe("Execution mode (default: parallel)."),
-        stopOnError: z.boolean().optional().describe("Stop sequential run on first error (default: true)."),
-        steps: z
-          .array(
-            z.object({
-              id: z.string().optional(),
-              server: z.string(),
-              tool: z.string(),
-              arguments: z.record(z.any()).optional(),
-              rawOutput: z.boolean().optional(),
-              maxOutputChars: z.number().int().min(500).max(200000).optional(),
-              bypassCache: z.boolean().optional(),
-            })
-          )
-          .min(1)
-          .max(20)
-          .optional()
-          .describe("Ad-hoc list of 1-20 steps (required unless macro is specified)."),
-      },
-    },
-    async (params) => {
-      try {
-        const res = await actions.batchCall(params);
-        const isErr = Boolean(res?.error || res?.hasErrors);
-        const dataNow = registryStore.getData();
-        const guarded = applyOutputGuard(
-          { content: [{ type: "text", text: JSON.stringify(res) }], ...(isErr ? { isError: true } : {}) },
-          {
-            serverId: "batch",
-            toolName: params.macro || "router_batch_call",
-            config: { ...dataNow.outputGuard, maxChars: Math.max(dataNow.outputGuard.maxChars, 24000) },
-            audit,
-          }
-        );
-        return guarded.result;
-      } catch (err) {
-        return jsonResult({ error: "BATCH_FAILED", message: scrubSecretValues(err?.message || String(err)) }, true);
+  server.registerTool("router_register_server", META_TOOL_DEFS.router_register_server, async (params) => {
+    try {
+      const res = await actions.registerServer(params);
+      if (res?._isError) {
+        const { _isError, ...clean } = res;
+        return jsonResult(clean, true);
       }
+      return jsonResult(res);
+    } catch (err) {
+      return jsonResult({ error: scrubSecretValues(err?.message || String(err)) }, true);
     }
-  );
+  });
 
-  server.registerTool(
-    "router_manage_server",
-    {
-      description:
-        "Control backend lifecycle & router features: status, wake, sleep, refresh_catalog, sync_discovered, probe_missing, unregister, set_profile, list_profiles, pin_tool, unpin_tool, list_resources, read_resource, list_prompts, get_prompt, metrics, clear_cache, stderr_tail.",
-      inputSchema: {
-        action: z
-          .enum([
-            "status",
-            "wake",
-            "sleep",
-            "refresh_catalog",
-            "sync_discovered",
-            "probe_missing",
-            "unregister",
-            "set_profile",
-            "list_profiles",
-            "pin_tool",
-            "unpin_tool",
-            "list_resources",
-            "read_resource",
-            "list_prompts",
-            "get_prompt",
-            "metrics",
-            "clear_cache",
-            "stderr_tail",
-          ])
-          .describe("Management action to execute."),
-        server: z.string().optional().describe("Target backend server ID (or 'all')."),
-        live: z.boolean().optional().describe("For refresh_catalog: wake servers to sync live schemas."),
-        profile: z.string().optional().describe("For set_profile: profile name."),
-        prewarm: z.boolean().optional().describe("For set_profile: pre-warm profile servers (default: false)."),
-        persist: z.boolean().optional().describe("For set_profile: persist activeProfile to registry.json."),
-        tool: z.string().optional().describe("For pin_tool / unpin_tool: exact tool name."),
-        uri: z.string().optional().describe("For read_resource: MCP resource URI."),
-        promptName: z.string().optional().describe("For get_prompt: MCP prompt name."),
-        promptArgs: z.record(z.string()).optional().describe("For get_prompt: prompt arguments."),
-      },
-    },
-    async (params) => {
-      try {
-        const res = await actions.manageServer(params);
-        if (res?._isError) {
-          const { _isError, ...clean } = res;
-          return jsonResult(clean, true);
-        }
-        return jsonResult(res);
-      } catch (err) {
-        return jsonResult({ error: scrubSecretValues(err?.message || String(err)) }, true);
-      }
+  server.registerTool("router_search_skills", META_TOOL_DEFS.router_search_skills, async (params) => {
+    try {
+      const res = actions.searchSkills(params);
+      return jsonResult(res, Boolean(res?.error));
+    } catch (err) {
+      return jsonResult({ error: scrubSecretValues(err?.message || String(err)) }, true);
     }
-  );
-
-  server.registerTool(
-    "router_register_server",
-    {
-      description:
-        "Register or update a backend MCP server (stdio, http, or sse) in registry.json. Set probeAndSleep=true to cache schemas immediately and put it back to sleep.",
-      inputSchema: {
-        id: z
-          .string()
-          .regex(VALID_SERVER_ID_RE)
-          .describe("Unique lowercase server ID (cannot be 'all')."),
-        transport: z.enum(["stdio", "http", "sse"]).describe("MCP transport type."),
-        command: z.string().optional().describe("For stdio: executable path."),
-        args: z.array(z.string()).optional().describe("For stdio: command arguments."),
-        cwd: z.string().optional().describe("For stdio: working directory."),
-        env: z.record(z.string()).optional().describe("For stdio: env vars (${ENV_VAR} / ${keychain:svc/acct})."),
-        url: z.string().optional().describe("For http/sse: endpoint URL."),
-        headers: z.record(z.string()).optional().describe("For http/sse: headers (${ENV_VAR} / ${keychain:svc/acct})."),
-        enabled: z.boolean().optional().describe("Enable auto-wake (default: true)."),
-        idleTimeoutSec: z.number().min(0).max(86400).optional().describe("Idle seconds before auto-sleep (default: 300)."),
-        memoizeTtlSec: z.number().min(0).max(3600).optional().describe("Read-only result cache TTL in seconds."),
-        description: z.string().describe("Concise 1-2 sentence description."),
-        tags: z.array(z.string()).optional().describe("EN/VI search keywords."),
-        policy: z
-          .object({
-            readOnly: z.boolean().optional(),
-            readOnlySqlGuard: z.boolean().optional(),
-            allowTools: z.array(z.string()).optional(),
-            denyTools: z.array(z.string()).optional(),
-            askTools: z.array(z.string()).optional(),
-            argumentRules: z
-              .array(
-                z.object({
-                  tool: z.string().optional(),
-                  arg: z.string().optional(),
-                  denyPattern: z.string().optional(),
-                  allowPattern: z.string().optional(),
-                  action: z.enum(["deny", "ask"]).optional(),
-                  optional: z.boolean().optional(),
-                  reason: z.string().optional(),
-                })
-              )
-              .optional(),
-            maxCallsPerSession: z.number().int().min(0).optional(),
-          })
-          .optional()
-          .describe("Guardrails 2.0 policy configuration."),
-        probeAndSleep: z.boolean().optional().describe("Wake once to cache schemas then sleep (default: true)."),
-      },
-    },
-    async (params) => {
-      try {
-        const res = await actions.registerServer(params);
-        if (res?._isError) {
-          const { _isError, ...clean } = res;
-          return jsonResult(clean, true);
-        }
-        return jsonResult(res);
-      } catch (err) {
-        return jsonResult({ error: scrubSecretValues(err?.message || String(err)) }, true);
-      }
-    }
-  );
-
-  server.registerTool(
-    "router_search_skills",
-    {
-      description:
-        "Search SKILL.md runbooks (frontmatter + headings) across plugins and ~/agent-library/skills with instant file-level mtime detection, OR read a specific skill section/TOC directly without dumping the full file.",
-      inputSchema: {
-        query: z.string().optional().describe("Keywords or EN/VI intent describing the workflow needed."),
-        filter: z.enum(["all", "disabled-plugins", "plugins", "library"]).optional().describe("Scope filter (default: all)."),
-        limit: z.number().int().min(1).max(25).optional().describe("Max skills to return (default: 8)."),
-        refresh: z.boolean().optional().describe("Force rescan (default: false; file mtime changes auto-detected)."),
-        includeToc: z.boolean().optional().describe("Include Markdown headings list per matched skill (default: false)."),
-        readSkill: z.string().optional().describe("Exact skill name or path to read directly (returns TOC or section)."),
-        section: z.string().optional().describe("When readSkill is set: return only the matching Markdown heading section."),
-        tocOnly: z.boolean().optional().describe("When readSkill is set: return only heading TOC and line numbers."),
-      },
-    },
-    async (params) => {
-      try {
-        const res = actions.searchSkills(params);
-        return jsonResult(res, Boolean(res?.error));
-      } catch (err) {
-        return jsonResult({ error: scrubSecretValues(err?.message || String(err)) }, true);
-      }
-    }
-  );
+  });
 
   const initialPins = [
     ...(data.pinnedTools || []),
@@ -1327,6 +1213,7 @@ export function createRouterRuntime({
     pinManager,
     actions,
     invokeTool,
+    invokeBatch,
     async shutdown() {
       approvals.cancelAll();
       defaultKeychainResolver.clearCache();

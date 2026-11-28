@@ -1,8 +1,12 @@
+import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { expandHome, parseJsonc } from "./config.js";
+import { RESERVED_SERVER_IDS, VALID_SERVER_ID_RE } from "./schemas.js";
+
+const SAFE_PKG_RE = /^[A-Za-z0-9@._/:-]{1,200}$/;
 
 function resolveExecutable(name) {
   try {
@@ -23,24 +27,68 @@ function slugifyId(raw) {
     .replace(/[^a-z0-9_-]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 48);
-  if (!clean || !/^[a-z0-9]/.test(clean) || clean === "all") {
+  if (!clean || !/^[a-z0-9]/.test(clean) || RESERVED_SERVER_IDS.has(clean)) {
     clean = `mcp-${clean || "server"}`.slice(0, 48);
   }
   return clean;
 }
 
+function validateExplicitId(id) {
+  if (!id) return null;
+  const clean = String(id).trim();
+  if (!VALID_SERVER_ID_RE.test(clean) || RESERVED_SERVER_IDS.has(clean)) {
+    throw new Error(`Invalid or reserved server ID "${id}". Must match /^[a-z0-9][a-z0-9_-]{0,63}$/ and cannot be "all".`);
+  }
+  return clean;
+}
+
+function detectEntryTransport(entry) {
+  const url = entry?.url || entry?.serverUrl;
+  if (entry?.transport === "sse" || (typeof url === "string" && /\/sse(\?|$)/i.test(url))) {
+    return "sse";
+  }
+  return url ? "http" : "stdio";
+}
+
+function assertSafePackageToken(pkg, label) {
+  const clean = String(pkg || "").trim();
+  if (!clean || clean.startsWith("-") || !SAFE_PKG_RE.test(clean)) {
+    throw new Error(`Invalid ${label} target "${pkg}": cannot be empty, start with "-", or contain shell/whitespace characters.`);
+  }
+  return clean;
+}
+
+function atomicWritePrivateJson(targetPath, obj) {
+  const tmp = `${targetPath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(obj, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+  fs.renameSync(tmp, targetPath);
+}
+
+function createBackup(fullPath, rawText, tag = "") {
+  const suffix = `${Date.now()}-${tag ? `${slugifyId(tag)}-` : ""}${crypto.randomBytes(4).toString("hex")}`;
+  const backupPath = `${fullPath}.mcproute-bak-${suffix}`;
+  fs.writeFileSync(backupPath, rawText, { mode: 0o600, flag: "wx" });
+  return backupPath;
+}
+
 /**
  * Smart target parser for `mcproute add <target>`:
- * Supports HTTP/SSE URLs, local .js/.py scripts, `uvx:<pkg>`, `docker:<image>`, or npm packages (`npx -y`).
+ * Supports HTTP/SSE URLs, local .js/.py/executable scripts, `uvx:<pkg>`, `docker:<image>`, or npm packages (`npx -y`).
  */
 export function parseAddTarget(target, { id = null, runtime = null, headers = {}, env = {}, readOnly = false } = {}) {
   const raw = String(target || "").trim();
   if (!raw) throw new Error("Target is required (npm package, URL, local script, uvx:<pkg>, or docker:<image>).");
+  const explicitId = validateExplicitId(id);
+
+  // Reject unsupported URI schemes like file://, ftp://, git+ssh:// explicitly!
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) && !/^https?:\/\//i.test(raw)) {
+    throw new Error(`Unsupported URL scheme in "${raw}". Only http:// and https:// are supported.`);
+  }
 
   if (/^https?:\/\//i.test(raw)) {
     const u = new URL(raw);
     const isSse = /\/sse(\?|$)/i.test(u.pathname) || runtime === "sse";
-    const derivedId = id || slugifyId(u.hostname.replace(/^mcp\.|^api\./, "").split(".")[0]);
+    const derivedId = explicitId || slugifyId(u.hostname.replace(/^mcp\.|^api\./, "").split(".")[0]);
     return {
       id: derivedId,
       transport: isSse ? "sse" : "http",
@@ -53,8 +101,8 @@ export function parseAddTarget(target, { id = null, runtime = null, headers = {}
   }
 
   if (raw.startsWith("uvx:") || runtime === "uvx") {
-    const pkg = raw.startsWith("uvx:") ? raw.slice(4) : raw;
-    const derivedId = id || slugifyId(pkg);
+    const pkg = assertSafePackageToken(raw.startsWith("uvx:") ? raw.slice(4) : raw, "uvx");
+    const derivedId = explicitId || slugifyId(pkg);
     return {
       id: derivedId,
       transport: "stdio",
@@ -68,13 +116,15 @@ export function parseAddTarget(target, { id = null, runtime = null, headers = {}
   }
 
   if (raw.startsWith("docker:") || runtime === "docker") {
-    const image = raw.startsWith("docker:") ? raw.slice(7) : raw;
-    const derivedId = id || slugifyId(image.split("/").pop()?.split(":")[0] || "docker");
+    const image = assertSafePackageToken(raw.startsWith("docker:") ? raw.slice(7) : raw, "docker image");
+    const derivedId = explicitId || slugifyId(image.split("/").pop()?.split(":")[0] || "docker");
+    // Forward env variable NAMES via `-e KEY` (values remain in process env, off argv!)
+    const envFlags = Object.keys(env || {}).flatMap((k) => (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) ? ["-e", k] : []));
     return {
       id: derivedId,
       transport: "stdio",
       command: resolveExecutable("docker"),
-      args: ["run", "-i", "--rm", image],
+      args: ["run", "-i", "--rm", ...envFlags, image],
       env,
       description: `Docker MCP server (${image}).`,
       tags: [derivedId, "docker"],
@@ -82,41 +132,54 @@ export function parseAddTarget(target, { id = null, runtime = null, headers = {}
     };
   }
 
+  const looksLikeLocalPath = raw.startsWith("./") || raw.startsWith("../") || raw.startsWith("/") || raw.startsWith("~/");
   const expanded = expandHome(raw);
   if (fs.existsSync(expanded) && fs.statSync(expanded).isFile()) {
     const absPath = path.resolve(expanded);
     const ext = path.extname(absPath).toLowerCase();
-    const derivedId = id || slugifyId(path.basename(absPath, ext));
-    const command = ext === ".py" ? resolveExecutable("python3") : process.execPath;
+    const derivedId = explicitId || slugifyId(path.basename(absPath, ext));
+    let command;
+    let args;
+    if (ext === ".py") {
+      command = resolveExecutable("python3");
+      args = [absPath];
+    } else if (ext === ".js" || ext === ".mjs" || ext === ".cjs") {
+      command = process.execPath;
+      args = [absPath];
+    } else {
+      // Direct executable binary or shell script
+      command = absPath;
+      args = [];
+    }
     return {
       id: derivedId,
       transport: "stdio",
       command,
-      args: [absPath],
+      args,
       env,
-      description: `Local script MCP server (${path.basename(absPath)}).`,
+      description: `Local MCP server (${path.basename(absPath)}).`,
       tags: [derivedId, "local"],
       policy: { readOnly: Boolean(readOnly), allowTools: [], denyTools: [] },
     };
   }
+  if (looksLikeLocalPath) {
+    throw new Error(`Local MCP target file not found: "${expanded}".`);
+  }
 
-  // Default: npm package executed via npx -y
-  const derivedId = id || slugifyId(raw);
+  const pkg = assertSafePackageToken(raw, "npm package");
+  const derivedId = explicitId || slugifyId(pkg);
   return {
     id: derivedId,
     transport: "stdio",
     command: resolveExecutable("npx"),
-    args: ["-y", raw],
+    args: ["-y", pkg],
     env,
-    description: `NPM MCP server (${raw}).`,
+    description: `NPM MCP server (${pkg}).`,
     tags: [derivedId, "npm"],
     policy: { readOnly: Boolean(readOnly), allowTools: [], denyTools: [] },
   };
 }
 
-/**
- * Derive rich search description & keywords directly from probed live tool schemas.
- */
 export function generateMetadataFromTools(id, tools = [], fallbackDescription = "") {
   if (!Array.isArray(tools) || tools.length === 0) {
     return { description: fallbackDescription || `MCP server "${id}"`, tags: [id] };
@@ -149,14 +212,15 @@ export function generateMetadataFromTools(id, tools = [], fallbackDescription = 
 export function getKnownClientConfigs() {
   const home = os.homedir();
   return [
-    { client: "antigravity", path: path.join(home, ".gemini", "config", "mcp_config.json"), rootKey: "mcpServers" },
-    { client: "claude-code", path: path.join(home, ".claude.json"), rootKey: "mcpServers" },
+    { client: "antigravity", path: path.join(home, ".gemini", "config", "mcp_config.json"), rootKey: "mcpServers", supportsDisabled: true },
+    { client: "claude-code", path: path.join(home, ".claude.json"), rootKey: "mcpServers", supportsDisabled: false },
     {
       client: "claude-desktop",
       path: path.join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json"),
       rootKey: "mcpServers",
+      supportsDisabled: false,
     },
-    { client: "cursor", path: path.join(home, ".cursor", "mcp.json"), rootKey: "mcpServers" },
+    { client: "cursor", path: path.join(home, ".cursor", "mcp.json"), rootKey: "mcpServers", supportsDisabled: true },
   ];
 }
 
@@ -181,9 +245,6 @@ function estimateDirectServerTokens(serverKey, schemaCacheRoot) {
   return { tools: null, estimatedTokens: 1800, source: "estimate" };
 }
 
-/**
- * Scan directly-mounted MCP configs across AI clients and quantify context token bloat.
- */
 export function auditDirectMcps({ targets = null, schemaCacheRoot = "~/.gemini/antigravity/mcp" } = {}) {
   const configs = targets || getKnownClientConfigs();
   const findings = [];
@@ -204,7 +265,7 @@ export function auditDirectMcps({ targets = null, schemaCacheRoot = "~/.gemini/a
           client: cfg.client,
           configPath: fullPath,
           serverKey: key,
-          transport: entry.url || entry.serverUrl ? "http" : "stdio",
+          transport: detectEntryTransport(entry),
           requiresOAuth,
           tools: est.tools,
           estimatedTokensPerTurn: est.estimatedTokens,
@@ -232,50 +293,56 @@ export function auditDirectMcps({ targets = null, schemaCacheRoot = "~/.gemini/a
   };
 }
 
-/**
- * Safely migrate a directly-mounted MCP server into mcproute via zero-secret `sourceRef`:
- * creates a 0600 backup, sets `disabled: true` in source config, and adds a sourceRef entry to registry.json.
- */
-export function migrateDirectMcp({ configPath, serverKey, registryStore, audit }) {
+export function migrateDirectMcp({ configPath, serverKey, clientName = "", registryStore, audit }) {
   const fullPath = expandHome(configPath);
   if (!fs.existsSync(fullPath)) throw new Error(`Config file not found: ${fullPath}`);
+  const realTarget = fs.lstatSync(fullPath).isSymbolicLink() ? fs.realpathSync(fullPath) : fullPath;
 
-  const rawText = fs.readFileSync(fullPath, "utf8");
-  const parsed = parseJsonc(rawText);
+  const rawText = fs.readFileSync(realTarget, "utf8");
+  const parsed = rawText.trim() ? parseJsonc(rawText) : {};
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Invalid JSON object in ${realTarget}`);
+  }
   const map = parsed.mcpServers;
   if (!map || !Object.prototype.hasOwnProperty.call(map, serverKey)) {
-    throw new Error(`Server "${serverKey}" not found in ${fullPath}`);
+    throw new Error(`Server "${serverKey}" not found in ${realTarget}`);
   }
   const entry = map[serverKey];
   if (entry.authProviderType) {
     throw new Error(`Server "${serverKey}" requires host OAuth (${entry.authProviderType}) and should stay as a plugin.`);
   }
 
-  const backupPath = `${fullPath}.mcproute-bak-${Date.now()}`;
-  fs.writeFileSync(backupPath, rawText, { mode: 0o600 });
+  const backupPath = createBackup(realTarget, rawText, serverKey);
 
+  // Disambiguate colliding server IDs cleanly so existing registry entries are never clobbered
+  let id = slugifyId(serverKey);
+  const existing = registryStore.getServer(id);
+  if (existing && existing.sourceRef?.path !== realTarget) {
+    id = slugifyId(clientName ? `${id}-${clientName}` : `${id}-migrated`);
+  }
+
+  const transport = detectEntryTransport(entry);
   map[serverKey] = { ...entry, disabled: true };
-  const tmp = `${fullPath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(parsed, null, 2)}\n`, { mode: 0o600 });
-  fs.renameSync(tmp, fullPath);
+  atomicWritePrivateJson(realTarget, parsed);
 
-  const id = slugifyId(serverKey);
   registryStore.upsertServer(id, {
     enabled: true,
     autoDiscovered: false,
-    sourceRef: { kind: "mcp_config", path: fullPath, key: serverKey },
-    transport: entry.url || entry.serverUrl ? "http" : "stdio",
-    description: `Migrated from ${path.basename(fullPath)} (${serverKey}) via zero-secret sourceRef.`,
+    sourceRef: { kind: "mcp_config", path: realTarget, key: serverKey },
+    transport,
+    description: `Migrated from ${path.basename(realTarget)} (${serverKey}) via zero-secret sourceRef.`,
     tags: [id, serverKey, "migrated"],
   });
 
-  audit?.log("server_migrated", { id, serverKey, configPath: fullPath, backupPath });
-  return { migrated: true, id, serverKey, backupPath };
+  audit?.log("server_migrated", { id, serverKey, configPath: realTarget, backupPath, transport });
+  const clientInfo = getKnownClientConfigs().find((c) => c.client === clientName);
+  const note =
+    clientInfo && !clientInfo.supportsDisabled
+      ? `Note: ${clientName} ignores "disabled: true" — you may remove "${serverKey}" from ${realTarget} once verified.`
+      : undefined;
+  return { migrated: true, id, serverKey, transport, backupPath, ...(note ? { note } : {}) };
 }
 
-/**
- * Attach mcproute into an AI client's MCP configuration file safely with automatic backup.
- */
 export function attachToClient(
   clientName,
   { indexPath, sharedDaemon = true, configPathOverride = null, socketPath = null } = {}
@@ -291,13 +358,19 @@ export function attachToClient(
   }
 
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  let realTarget = targetPath;
   let parsed = {};
   let backupPath = null;
   if (fs.existsSync(targetPath)) {
-    const raw = fs.readFileSync(targetPath, "utf8");
-    backupPath = `${targetPath}.mcproute-bak-${Date.now()}`;
-    fs.writeFileSync(backupPath, raw, { mode: 0o600 });
-    parsed = parseJsonc(raw);
+    if (fs.lstatSync(targetPath).isSymbolicLink()) {
+      realTarget = fs.realpathSync(targetPath);
+    }
+    const raw = fs.readFileSync(realTarget, "utf8");
+    backupPath = createBackup(realTarget, raw, `attach-${clientName}`);
+    parsed = raw.trim() ? parseJsonc(raw) : {};
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`Existing config ${realTarget} is not a JSON object.`);
+    }
   }
 
   parsed.mcpServers = parsed.mcpServers || {};
@@ -316,11 +389,8 @@ export function attachToClient(
       : {}),
   };
 
-  const tmp = `${targetPath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(parsed, null, 2)}\n`, { mode: 0o600 });
-  fs.renameSync(tmp, targetPath);
-
-  return { attached: true, client: clientName, configPath: targetPath, backupPath, sharedDaemon };
+  atomicWritePrivateJson(realTarget, parsed);
+  return { attached: true, client: clientName, configPath: realTarget, backupPath, sharedDaemon };
 }
 
 function escapeXml(str) {
@@ -333,7 +403,10 @@ function escapeXml(str) {
 }
 
 /**
- * Generate a macOS LaunchAgent plist so `mcprouted` + Control Center auto-start on login.
+ * Generate a hardened macOS LaunchAgent plist:
+ * - Umask 0077 (63) so log files are created 0600
+ * - KeepAlive on crash only (`SuccessfulExit: false`) so `mcproute daemon stop` stays stopped!
+ * - Includes merged PATH so `uvx` / Homebrew / node toolchains resolve under launchd
  */
 export function generateLaunchAgentPlist({
   nodeBin = process.execPath,
@@ -346,9 +419,22 @@ export function generateLaunchAgentPlist({
   enableDashboard = true,
   logDir = path.join(os.homedir(), ".mcproute", "logs"),
 } = {}) {
+  if (!Number.isInteger(dashboardPort) || dashboardPort < 1 || dashboardPort > 65535) {
+    throw new Error(`Invalid dashboardPort "${dashboardPort}" (must be integer 1..65535).`);
+  }
   const args = [nodeBin, daemonEntryPath];
   if (enableDashboard) args.push("--dashboard");
+  const mergedPath = [
+    path.dirname(nodeBin),
+    path.join(os.homedir(), ".local", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+  ].join(":");
+
   const envEntries = {
+    PATH: mergedPath,
     MCP_ROUTER_REGISTRY: registryPath,
     MCP_ROUTER_CACHE: cachePath,
     MCP_ROUTER_AUDIT: auditPath,
@@ -368,6 +454,8 @@ export function generateLaunchAgentPlist({
   <dict>
     <key>Label</key>
     <string>com.mcproute.daemon</string>
+    <key>Umask</key>
+    <integer>63</integer>
     <key>ProgramArguments</key>
     <array>
 ${argsXml}
@@ -379,7 +467,10 @@ ${envXml}
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <true/>
+    <dict>
+      <key>SuccessfulExit</key>
+      <false/>
+    </dict>
     <key>StandardOutPath</key>
     <string>${escapeXml(path.join(logDir, "mcprouted.out.log"))}</string>
     <key>StandardErrorPath</key>

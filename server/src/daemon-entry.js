@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { ensureRegistrySeeded } from "./config.js";
 import { getDefaultDaemonPaths, startDaemon } from "./daemon.js";
+import { auditDirectMcps } from "./onboarding.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const serverRoot = path.resolve(__dirname, "..");
@@ -14,20 +15,23 @@ const auditPath = process.env.MCP_ROUTER_AUDIT || path.join(serverRoot, "audit.j
 const defaults = getDefaultDaemonPaths();
 const socketPath = process.env.MCP_ROUTER_SOCKET || defaults.socketPath;
 
-if (!fs.existsSync(registryPath) && fs.existsSync(exampleRegistryPath)) {
-  fs.mkdirSync(path.dirname(registryPath), { recursive: true, mode: 0o700 });
-  fs.copyFileSync(exampleRegistryPath, registryPath);
-  fs.chmodSync(registryPath, 0o600);
-}
+ensureRegistrySeeded(registryPath, exampleRegistryPath);
 
 const enableDashboard = process.env.MCP_ROUTER_DASHBOARD === "1" || process.argv.includes("--dashboard");
-const dashboardPort = Number(process.env.MCP_ROUTER_DASHBOARD_PORT || 4319);
+const rawPort = Number(process.env.MCP_ROUTER_DASHBOARD_PORT || 4319);
+const dashboardPort = Number.isInteger(rawPort) && rawPort >= 0 && rawPort <= 65535 ? rawPort : 4319;
 
 let onStartDashboard = null;
 if (enableDashboard) {
-  onStartDashboard = async (runtime, adminToken) => {
+  onStartDashboard = async (runtime) => {
     const { startDashboard } = await import("./dashboard.js");
-    return startDashboard({ runtime, port: dashboardPort, authToken: adminToken });
+    // Decoupled dashboard token (never reuses daemon adminToken!)
+    return startDashboard({
+      runtime,
+      port: dashboardPort,
+      migrationAuditFn: () =>
+        auditDirectMcps({ schemaCacheRoot: runtime.registryStore.getData().autoSync?.schemaCacheRoot }),
+    });
   };
 }
 
@@ -56,12 +60,19 @@ startDaemon({
   cachePath,
   auditPath,
   onStartDashboard,
+  onStopped: () => {
+    if (!shuttingDown) {
+      shuttingDown = true;
+      process.exit(0);
+    }
+  },
 })
   .then((d) => {
     daemon = d;
     process.stderr.write(`[mcprouted] ready on ${d.socketPath} (pid ${process.pid})\n`);
-    if (d.dashboardInfo?.url) {
-      process.stderr.write(`[mcprouted] dashboard at ${d.dashboardInfo.url}\n`);
+    if (d.dashboardInfo?.baseUrl) {
+      // Never print auth tokens to stderr/log files!
+      process.stderr.write(`[mcprouted] dashboard listening at ${d.dashboardInfo.baseUrl}\n`);
     }
   })
   .catch((err) => {

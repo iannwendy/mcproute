@@ -1,8 +1,8 @@
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { createBridgeServer, ensureDaemonRunning } from "./bridge.js";
+import { ensureRegistrySeeded } from "./config.js";
 import { getDefaultDaemonPaths } from "./daemon.js";
 import { createRouterRuntime } from "./server.js";
 
@@ -20,11 +20,7 @@ const useSharedDaemon =
   process.argv.includes("--daemon") ||
   process.argv.includes("--shared");
 
-if (!fs.existsSync(registryPath) && fs.existsSync(exampleRegistryPath)) {
-  fs.mkdirSync(path.dirname(registryPath), { recursive: true, mode: 0o700 });
-  fs.copyFileSync(exampleRegistryPath, registryPath);
-  fs.chmodSync(registryPath, 0o600);
-}
+ensureRegistrySeeded(registryPath, exampleRegistryPath);
 
 let activeHandle = null;
 let shuttingDown = false;
@@ -43,22 +39,27 @@ async function shutdown(signal) {
 process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 process.stdin.on("close", () => shutdown("stdin_close"));
+process.stdout.on("error", (err) => {
+  if (err?.code === "EPIPE") shutdown("stdout_epipe");
+});
 process.on("unhandledRejection", (err) => {
   process.stderr.write(`[mcp-router] unhandledRejection: ${err?.stack || err}\n`);
 });
 
 async function main() {
-  const transport = new StdioServerTransport();
-
   if (useSharedDaemon) {
+    const socketPath = process.env.MCP_ROUTER_SOCKET || getDefaultDaemonPaths().socketPath;
+    const ensureAlive = () => ensureDaemonRunning({ socketPath, registryPath, cachePath, auditPath });
     try {
-      const socketPath = process.env.MCP_ROUTER_SOCKET || getDefaultDaemonPaths().socketPath;
-      await ensureDaemonRunning({ socketPath, registryPath, cachePath, auditPath });
-      activeHandle = await createBridgeServer({ socketPath });
+      await ensureAlive();
+      activeHandle = await createBridgeServer({ socketPath, ensureAlive });
+      const transport = new StdioServerTransport();
       await activeHandle.server.connect(transport);
       process.stderr.write(`[mcp-router] v2.0 bridge ready (shared daemon: ${socketPath})\n`);
       return;
     } catch (err) {
+      await activeHandle?.shutdown().catch(() => {});
+      activeHandle = null;
       process.stderr.write(`[mcp-router] daemon bridge failed (${err?.message}); falling back to standalone\n`);
     }
   }
@@ -69,6 +70,7 @@ async function main() {
     auditPath,
     workspaceDir,
   });
+  const transport = new StdioServerTransport();
   await activeHandle.server.connect(transport);
   process.stderr.write(`[mcp-router] v2.0 standalone ready (registry: ${registryPath})\n`);
 }
