@@ -1,11 +1,12 @@
 {
   "name": "mcp-router",
-  "displayName": "Dynamic MCP & Skill Router",
-  "version": "1.1.0",
-  "description": "On-demand MCP Gateway & Skill Indexer with auto-onboarding: keeps heavy MCP servers and niche skills asleep behind 7 lightweight meta-tools with BM25 search, policy guardrails, idle auto-sleep, sourceRef auto-sync, and instant skill discovery.",
+  "displayName": "mcproute v2 — Dynamic MCP Gateway & Skill OS",
+  "version": "2.0.0",
+  "description": "Local MCP Gateway, Shared Daemon Hub, Control Center Dashboard, Context Firewall & Skill Indexer: keeps heavy MCP servers and niche skills asleep behind 8 meta-tools with hybrid EN/VI search, 1-hop schemas, Guardrails 2.0, Keychain vault, profiles, macros, dynamic pinning, and zero-secret sourceRef sync.",
   "suggestedPrompts": [
-    "List all sleeping and active MCP servers managed by mcp-router",
-    "Install and auto-register a new MCP server into mcp-router with probe-and-sleep",
-    "Search disabled plugins and ~/agent-library/skills for a specialized runbook"
+    "List all sleeping and active MCP servers and context token savings",
+    "Search tools and skills together for my task with inline schemas",
+    "Switch to the data-gcp or safe-readonly work profile",
+    "Install and auto-register a new MCP server into mcp-router with probe-and-sleep"
   ]
 }

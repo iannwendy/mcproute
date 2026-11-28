@@ -1,5 +1,6 @@
 {
-  "version": 1,
+  "version": 2,
+  "activeProfile": "default",
   "autoSync": {
     "enabled": true,
     "mcpConfigPath": "~/.gemini/config/mcp_config.json",
@@ -10,8 +11,41 @@
     "idleTimeoutSec": 300,
     "connectTimeoutMs": 25000,
     "callTimeoutMs": 90000,
-    "maxCallsPerSession": 300
+    "maxCallsPerSession": 300,
+    "maxRunningServers": 6,
+    "memoizeTtlSec": 0,
+    "circuitBreakerThreshold": 3,
+    "circuitBreakerCooldownMs": 30000,
+    "retryReadOnly": 1
   },
+  "outputGuard": {
+    "enabled": true,
+    "scrubSecrets": true,
+    "maxChars": 16000,
+    "maxLines": 300,
+    "previewHeadChars": 4000,
+    "previewTailChars": 1500,
+    "spillDir": "~/.mcproute/spill",
+    "maxSpillFiles": 100,
+    "maxSpillAgeHours": 24
+  },
+  "search": {
+    "telemetryBoost": true,
+    "synonyms": {},
+    "semantic": {
+      "enabled": true,
+      "provider": "local-ngram",
+      "ollamaUrl": "http://127.0.0.1:11434",
+      "ollamaModel": "nomic-embed-text"
+    }
+  },
+  "approval": {
+    "mode": "queue",
+    "timeoutMs": 60000
+  },
+  "pinnedTools": [],
+  "profiles": {},
+  "macros": {},
   "skillRoots": [
     {
       "label": "plugins",
@@ -26,7 +60,8 @@
     {
       "label": "shared-agents",
       "path": "~/.agents/skills",
-      "kind": "skills"
+      "kind": "skills",
+      "hostEnabled": true
     }
   ],
   "servers": {
@@ -55,8 +90,11 @@
       ],
       "policy": {
         "readOnly": false,
+        "readOnlySqlGuard": true,
         "allowTools": [],
         "denyTools": [],
+        "askTools": [],
+        "argumentRules": [],
         "maxCallsPerSession": 200
       }
     },
@@ -64,8 +102,12 @@
       "enabled": false,
       "transport": "http",
       "url": "https://mcp.figma.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${keychain:mcproute-figma/token}"
+      },
       "idleTimeoutSec": 300,
-      "description": "Figma remote MCP server for inspecting Figma files, components, and design tokens. Set enabled=true and configure auth headers via ${ENV_VAR} when needed.",
+      "memoizeTtlSec": 60,
+      "description": "Figma remote MCP server for inspecting Figma files, components, and design tokens. Store token in macOS Keychain via `mcproute keychain set mcproute-figma token` and set enabled=true.",
       "tags": [
         "figma",
         "design",

@@ -1,50 +1,58 @@
 ---
 name: mcp-router
 description: >-
-  Dynamically discover, inspect, lazy-spawn, invoke, auto-register, and sleep backend MCP servers
-  (REA, Chrome DevTools, Figma, or newly installed stdio/HTTP MCPs) and auto-discover SKILL.md
-  runbooks across plugins and ~/agent-library/skills without bloating default context.
-  Use whenever a task needs tools/skills not directly mounted, OR whenever the user asks to
-  install, add, configure, or disable an MCP server or skill.
+  Dynamically discover, inspect, lazy-spawn, batch-execute, pin, auto-register, and sleep backend MCP servers
+  (stdio, Streamable HTTP, legacy SSE) and progressively read SKILL.md runbooks across plugins and ~/agent-library/skills
+  with Guardrails 2.0, Context Firewall spill-to-file, Work Profiles, Shared Daemon Hub, and Control Center Dashboard.
+  Use whenever a task needs tools/skills not directly mounted, OR whenever the user asks to install, add, migrate,
+  configure, profile, or disable an MCP server or skill.
 ---
 
-# Dynamic MCP & Skill Router (`mcp-router`)
+# `mcproute` v2 — Dynamic MCP Gateway, Shared Hub & Skill OS
 
-`mcp-router` keeps heavy MCP servers and niche skills asleep out of the default context behind 7 lightweight meta-tools with BM25 search, policy guardrails, idle auto-sleep, sanitized audit logging, and **automatic onboarding** for newly installed MCPs and skills.
+`mcproute` keeps heavy MCP servers and niche skills asleep behind **8 lightweight meta-tools**, slashing per-turn context bloat by ~90%+ while adding production guardrails, output spill protection, and multi-agent sharing.
 
-## 1. Using Sleeping MCP Tools On Demand
+## 1. Fast On-Demand Tool & Skill Flow
 
-1. `router_search_tools({ query, server?, limit? })` — 0ms offline BM25 search while backends sleep.
-2. `router_describe_tool({ tools: [{ server, tool }] })` — fetch exact JSON schema only for the 1–3 tools you will invoke.
-3. `router_call_tool({ server, tool, arguments })` — policy check + lazy-spawn + sanitized audit + idle timer reset.
-4. `router_manage_server({ action: "sleep", server })` — release RAM/child processes immediately when finished.
+1. **1-Hop Unified Discovery:**
+   `router_search_tools({ query, includeSchema: true, topSchemas: 3, includeSkills: true })`
+   - 0ms offline hybrid ranking: BM25 + Vietnamese accent-folding + EN/VI phrase synonyms + typo fuzzy + local semantic RRF + personal telemetry boost.
+   - Zero-blindspot: servers with `0` cached tools surface as `server_unprobed` (pass `autoProbe: true` or call `router_manage_server({ action: "probe_missing" })`).
+2. **Exact Schema (on cache miss or complex params):**
+   `router_describe_tool({ tools: [{ server, tool }] })`
+3. **Protected Execution:**
+   `router_call_tool({ server, tool, arguments, rawOutput?, maxOutputChars?, bypassCache? })`
+   - Enforces Guardrails 2.0 (MCP `readOnlyHint`/`destructiveHint`, dual-dialect SQL mutation lexer, custom `argumentRules`, `askTools` interactive approval).
+   - 0ms client-side JSON Schema argument validation BEFORE waking sleeping servers.
+   - Automatic Context Firewall: oversized responses spill scrubbed full text to `0600` files in `~/.mcproute/spill/` and return a clean head+tail preview.
+4. **Batch & Workflow Macros:**
+   `router_batch_call({ mode: "parallel" | "sequential", steps })` or `{ macro: "<name>", inputs: { ... } }` with `{{steps.0.json.field}}` / `{{input.key}}` piping.
+5. **Progressive Skill Reading (No 500-Line Dumps):**
+   - Search: `router_search_skills({ query, filter?, includeToc: true })`
+   - Read 1 section: `router_search_skills({ readSkill: "<skill-name>", section: "<heading>" })` or `{ readSkill: "<name>", tocOnly: true }`.
+6. **Lifecycle, Profiles, Pinning, Resources & Prompts:**
+   `router_manage_server({ action: "sleep" | "wake" | "status" | "probe_missing" | "sync_discovered" | "set_profile" | "list_profiles" | "pin_tool" | "unpin_tool" | "list_resources" | "read_resource" | "list_prompts" | "get_prompt" | "metrics" | "clear_cache" | "stderr_tail", ... })`
 
-## 2. Discovering Skills On Demand (Instant Auto-Index)
+## 2. Auto-Onboarding New MCPs & Skills
 
-Call `router_search_skills({ query, filter?: "all" | "disabled-plugins" | "plugins" | "library" })` and `read_file` the returned `SKILL.md` path. Directory `mtime` changes across `~/.gemini/config/plugins/*/skills/`, `~/agent-library/skills/`, and `~/.agents/skills/` are detected instantaneously with zero manual refresh.
+- **MCP Server:** Call `router_register_server` (`transport: "stdio" | "http" | "sse"`, `probeAndSleep: true`, `${keychain:service/account}` or `${ENV_VAR}` secrets, EN/VI tags, Guardrails 2.0 `policy`) — or from terminal run `mcproute add <npm-pkg | url | sse-url | uvx:pkg | docker:img | ./script.js>`.
+- **Skill:** Drop `<skill-name>/SKILL.md` into `~/agent-library/skills/` — file-level `mtime` is detected immediately.
+- **Sync disabled configs:** `router_manage_server({ action: "sync_discovered" })` ingests disabled global/plugin MCPs via zero-secret `sourceRef`.
 
-## 3. Auto-Onboarding Workflow (When Installing New MCPs or Skills)
-
-### Installing a New MCP Server
-1. Decide placement:
-   - Universal ultra-light MCP (`<= 5` tools used almost every session) → global `~/.gemini/config/mcp_config.json`.
-   - Everything else (default) → register directly into `mcp-router`.
-2. Install the package/binary if needed, resolving absolute paths (`which node` / `which npx`) so non-interactive spawns never miss PATH.
-3. Call `router_register_server`:
-   - Provide `id`, `transport` (`stdio` or `http`), `command`/`args` or `url`/`headers` (prefer `${ENV_VAR}` over literals), `description`, bilingual `tags`, `policy`, and `probeAndSleep: true`.
-   - `probeAndSleep: true` wakes the server once, caches all tool schemas into `catalog-cache.json` for 0ms offline search, and immediately puts it back to sleep.
-4. Verify with `router_search_tools({ server: "<id>", query: "" })`.
-
-### Installing a New Specialized Skill
-1. Place the skill directory at `~/agent-library/skills/<skill-name>/SKILL.md` (with optional `scripts/`, `references/`).
-2. Verify immediate discovery via `router_search_skills({ query: "<skill-name>", filter: "library" })`.
-
-### Syncing Externally Installed / Disabled Plugins & MCPs
-Call `router_manage_server({ action: "sync_discovered" })` (also runs automatically on router startup) to ingest newly disabled global `mcp_config.json` servers and disabled plugin MCPs via `sourceRef` (zero secret duplication; servers requiring Antigravity built-in `authProviderType` are safely flagged `enabled: false`).
-
-## 4. CLI Fallback (Outside MCP Calls)
+## 3. Power-User CLI, Shared Daemon Hub & Control Center
 
 ```bash
-node ~/.gemini/config/plugins/mcp-router/server/src/cli.js status
-node ~/.gemini/config/plugins/mcp-router/server/src/cli.js sync
+mcproute status                                      # Live daemon status, tools, skills & token savings
+mcproute probe-missing                               # Cache schemas for all 0-tool servers (probe-and-sleep)
+mcproute add @modelcontextprotocol/server-postgres --readonly
+mcproute migrate                                     # Audit direct-MCP token bloat across AI clients
+mcproute migrate --apply --server <key>              # Migrate with automatic 0600 backup & sourceRef
+mcproute attach claude-code                          # Share ONE mcprouted hub across Antigravity/Claude/Cursor
+mcproute daemon start --dashboard                    # Start shared hub + Control Center (127.0.0.1:4319)
+mcproute dashboard                                   # Open Control Center with one-time login code
+mcproute daemon plist --install                      # Auto-start mcprouted via macOS LaunchAgent
+mcproute profile use data-gcp --persist              # Lock GCP data backends to readOnly + SQL guard
+mcproute keychain set mcproute-figma token           # Store secret in macOS Keychain (hidden TTY input)
+mcproute approvals list                              # Review/approve pending askTools from terminal
+mcproute audit --stats                               # View call counts, cache hit rate, spills & latencies
 ```

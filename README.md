@@ -1,43 +1,44 @@
-# mcproute — Dynamic MCP & Skill Router
+# mcproute v2.0 — Dynamic MCP Gateway, Shared Daemon Hub, Control Center & Skill OS
 
-A lightweight local **MCP Gateway & Skill Indexer** (built as an Antigravity plugin) that keeps heavy backend MCP servers and specialized skills **asleep outside the default context**, exposing only **7 meta-tools** with BM25 offline search, policy guardrails, idle auto-sleep, sanitized audit logging, and automatic onboarding.
-
-## Why mcproute?
-
-Mounting 10+ MCP servers directly can dump **500+ tool definitions** into every conversation turn — inflating token cost, crowding out skills, and hurting tool selection accuracy.
-
-`mcproute` replaces static always-on MCP bloat with **on-demand progressive disclosure**:
+A local **MCP Gateway, Shared Daemon Hub, Control Center Web UI, Context Firewall & Skill Indexer** (packaged as an Antigravity plugin and multi-client hub for Claude Code, Claude Desktop, Cursor, and Codex). Keeps hundreds of heavy MCP tools and niche skills **asleep outside default context** behind **8 ultra-lean meta-tools**, slashing per-turn context bloat by ~90%+.
 
 ```mermaid
 flowchart LR
-    Agent["AI Agent (7 meta-tools)"] --> Router["mcproute (Stdio MCP Server)"]
-    Router --> Catalog["Offline BM25 Catalog (0ms search)"]
-    Router --> Policy["Policy Engine (allow/deny/readOnly/cap)"]
-    Router --> Skills["Skill Indexer (instant mtime watch)"]
-    Policy --> Pool["Lazy Process Pool (single-flight + idle reaper)"]
-    Pool -. "wake on demand / auto-sleep" .-> S1["Stdio MCP Backends"]
-    Pool -. "wake on demand / auto-sleep" .-> S2["Streamable HTTP Backends"]
-    Router --> Audit["Redacted audit.jsonl"]
+    A1["Antigravity / Claude / Cursor / Codex"] --> Bridge["Thin Stdio Bridge (8 meta-tools + pinned)"]
+    Bridge <--> Daemon["mcprouted Shared Hub (0600 Unix Socket)"]
+    UI["Control Center UI (127.0.0.1:4319 + SSE)"] <--> Daemon
+    Daemon --> Search["Search 2.0 (BM25 + EN/VI + Fuzzy + Local Vector RRF)"]
+    Daemon --> Guard["Guardrails 2.0 (SQL Lexer + Arg Rules + Approval Gate)"]
+    Daemon --> Firewall["Context Firewall (Scrubbed 0600 Spill-to-File)"]
+    Daemon --> Skills["Skill Indexer (File-mtime + Section Reader)"]
+    Guard --> Pool["Self-Healing Pool (LRU Cap + Retry + Circuit Breaker + TTL Memo)"]
+    Pool -. "stdio / Streamable HTTP / SSE" .-> Backends["Sleeping MCP Backends (Zero-Secret sourceRef & Keychain)"]
+    Daemon --> Audit["Key+Value Redacted audit.jsonl"]
 ```
 
-## Key Features
+## What's New in v2.0
 
-- **7 Meta-Tools instead of 500+ tools:**
+- **8 Meta-Tools + Adaptive 0-Hop Dynamic Pinning:**
   | Meta-Tool | Purpose |
   | :--- | :--- |
-  | `router_list_servers` | List registered backends, `sleeping`/`running`/`disabled` states, cached tool counts, and policies. |
-  | `router_search_tools` | 0ms offline BM25 search across all sleeping and running backends without spawning processes. |
-  | `router_describe_tool` | Fetch full `inputSchema` only for the exact 1–5 tools about to be called. |
-  | `router_call_tool` | Policy-checked invocation with single-flight lazy-spawning, timeout protection, and idle timer reset. |
-  | `router_manage_server` | Explicit `wake`, `sleep` (or `"all"`), `status`, `refresh_catalog`, `sync_discovered`, and `unregister`. |
-  | `router_register_server` | Auto-onboard a new stdio or Streamable HTTP MCP server (`probeAndSleep: true` caches schemas then sleeps). |
-  | `router_search_skills` | Search `SKILL.md` runbooks across disabled plugins and `~/agent-library/skills` with instant `mtime` detection. |
-- **Zero-Secret `sourceRef` Auto-Sync:** Automatically links disabled global `mcp_config.json` servers and disabled plugin MCPs by reference without copying tokens or credentials into `registry.json`.
-- **Policy Guardrails:** Per-server `enabled`, `denyTools` (always wins over `allowTools`), glob patterns, `readOnly` mode, and `maxCallsPerSession`.
-- **Sanitized Audit Trail:** Appends structured JSONL records to `server/audit.jsonl` while automatically redacting `token`, `secret`, `password`, `apiKey`, `authorization`, and `cookie` fields.
-- **Clean Lifecycle & No Zombies:** Single-flight startup deduplication, per-server idle auto-sleep timers, hot-reload reconciliation when `registry.json` changes, and graceful child teardown on `SIGINT`/`SIGTERM`/stdin close.
+  | `router_list_servers` | Live states (`sleeping`/`running`/`disabled`/`circuit_open`), active profile, pinned tools, and **exact context token savings**. |
+  | `router_search_tools` | **0ms offline hybrid search** (BM25 + Vietnamese accent-folding + EN/VI phrase synonyms + fuzzy + local vector RRF + telemetry boost), **1-hop `includeSchema: true`**, **unified `includeSkills: true`**, and **zero-blindspot `autoProbe: true`** for 0-tool servers. |
+  | `router_describe_tool` | Fetch full `inputSchema` & MCP tool `annotations` for 1–5 tools. |
+  | `router_call_tool` | **Guardrails 2.0** + **0ms client-side arg validation** + lazy-spawn with retry/memoization + **Context Firewall spill-to-file**. |
+  | `router_batch_call` | Parallel (bounded) or sequential piped (`{{steps.0.json.field}}`, `{{input.x}}`) batch execution & reusable named **Workflow Macros**. |
+  | `router_manage_server` | Lifecycle (`wake`/`sleep`/`probe_missing`/`sync_discovered`), **Work Profiles**, **Dynamic Pinning** (`pin_tool`/`unpin_tool`), **MCP Resources & Prompts forwarding**, `metrics`, `clear_cache`, `stderr_tail`. |
+  | `router_register_server` | Auto-onboard `stdio`, `http`, or `sse` backends with `probeAndSleep: true` and anti-self-escalation protection. |
+  | `router_search_skills` | File-level `mtime` skill indexer (frontmatter + headings) + **progressive `readSkill(section)` / `tocOnly`** reader. |
+- **Shared Local Daemon Hub (`mcprouted`):** One `0600` Unix socket daemon with exclusive lockfile and privilege-separated admin token — share warm backend PIDs across Antigravity, Claude Code, Cursor, and Codex with zero duplicate RAM or port conflicts, plus live pinned-tool push sync.
+- **Control Center Local Web Dashboard (`127.0.0.1:4319`):** Live SSE topology, RAM/PID metrics, token savings KPIs, 1-click Wake/Sleep/Probe/ReadOnly toggles, Work Profile switcher, Unified Search Playground, Live Audit & Stderr Inspector, Direct MCP Migration Audit, and real-time Interactive Approval Queue — hardened with Host anti-DNS-rebinding, Origin + `X-Mcproute-Csrf` guards, single-use 30s login codes, and per-request CSP script nonces.
+- **Guardrails 2.0 & macOS Keychain Vault:**
+  - `${keychain:service/account}` resolved via `/usr/bin/security` (stored via `-i` hex stdin — never on `argv` or plaintext JSON).
+  - Dual-dialect SQL mutation lexer (blocks ANSI/PostgreSQL `\'`, BigQuery/MySQL `#` comments, `/*!...*/` executable comments, stacked `;`, and DML/DDL while allowing safe quoted literals & scalar functions).
+  - Argument-level `denyPattern`/`allowPattern` rules, `askTools` interactive approval queue / macOS native dialog, key+value secret scrubbing across audit logs, stderr, errors, and spill files, and strict child-process `PATH`/env allowlisting.
+- **Context Firewall:** Oversized tool/resource/batch responses are scrubbed and spilled to `0600` files in `~/.mcproute/spill/` (auto-pruned by count & TTL) while returning a crisp head+tail preview + file path.
+- **Self-Healing Pool & Work Profiles:** LRU `maxRunningServers` eviction, descendant process-tree cleanup, read-only crash auto-retry, HTTP/SSE/stdio circuit breaker, bounded read-only TTL memoization with write invalidation, built-in safety profiles (`safe-readonly`, `data-gcp`, `reverse-eng`, `web-debug`, `minimal`), and `.mcproute.json` workspace profile detection (anti-downgrade).
 
-## Quick Install (Antigravity Plugin)
+## Quick Install
 
 Requires **Node.js >= 20**.
 
@@ -45,62 +46,38 @@ Requires **Node.js >= 20**.
 git clone https://github.com/iannwendy/mcproute.git
 cd mcproute
 chmod +x install.sh
-./install.sh
+./install.sh            # Standalone plugin mode (+ links ~/.local/bin/mcproute)
+./install.sh --daemon   # Shared mcprouted daemon hub mode (recommended for multi-client)
 ```
 
-`install.sh` will:
-1. Install the plugin into `~/.gemini/config/plugins/mcp-router/` and create `~/agent-library/skills/`.
-2. Generate `~/.gemini/config/plugins/mcp-router/mcp_config.json` using your exact absolute `node` binary path.
-3. Initialize `server/registry.json` from [server/registry.example.json](server/registry.example.json) (preserving any existing `registry.json`).
-4. Install npm dependencies and run the automated test suite.
+## CLI Reference (`mcproute`)
 
-## Configuration (`server/registry.json`)
-
-Edit `server/registry.json` directly (hot-reloaded automatically) or let your agent call `router_register_server`:
-
-```json
-{
-  "servers": {
-    "my-stdio-mcp": {
-      "enabled": true,
-      "transport": "stdio",
-      "command": "/path/to/node",
-      "args": ["/path/to/server.js"],
-      "idleTimeoutSec": 300,
-      "description": "Concise description for discovery",
-      "tags": ["domain", "keywords"],
-      "policy": {
-        "readOnly": false,
-        "allowTools": [],
-        "denyTools": ["delete_*"],
-        "maxCallsPerSession": 200
-      }
-    },
-    "my-remote-mcp": {
-      "enabled": true,
-      "transport": "http",
-      "url": "https://mcp.example.com/mcp",
-      "headers": {
-        "Authorization": "Bearer ${MY_API_TOKEN}"
-      },
-      "policy": {
-        "readOnly": true
-      }
-    }
-  }
-}
+```bash
+mcproute status                                      # Live status, servers, cached tools, skills & token savings
+mcproute sync                                        # Zero-secret sourceRef auto-sync of disabled MCPs/plugins
+mcproute probe-missing [serverId]                    # Probe all 0-tool servers & cache schemas (probe-and-sleep)
+mcproute search "chụp ảnh trang web" --skills        # Test hybrid EN/VI tool + skill search
+mcproute add @modelcontextprotocol/server-postgres --readonly
+mcproute add https://mcp.example.com/v1/sse          # Auto-detects npm, http, sse, uvx:, docker:, local scripts
+mcproute migrate                                     # Audit direct-MCP token bloat across Antigravity/Claude/Cursor
+mcproute migrate --apply --server <key>              # Migrate with automatic 0600 backup & sourceRef
+mcproute attach claude-code                          # Wire mcproute shared bridge into Claude Code / Cursor / Desktop
+mcproute profile list                                # List built-in & custom work profiles
+mcproute profile use data-gcp --persist              # Lock all GCP data backends to readOnly + SQL guard
+mcproute daemon start --dashboard                    # Start shared mcprouted hub + Control Center UI
+mcproute dashboard                                   # Attach/open Control Center with one-time login code
+mcproute daemon plist --install                      # Install macOS LaunchAgent (Umask 0077, crash-only KeepAlive)
+mcproute keychain set mcproute-figma token           # Hidden TTY secret entry into macOS Keychain
+mcproute approvals list                              # View or approve/deny queued askTools from CLI
+mcproute audit --stats                               # Call counts, cache hit %, spills, denied & p50/p95 latencies
 ```
 
-## CLI Helpers & Tests
+## Development & Tests
 
 ```bash
 cd server
 npm install
 npm test
-
-# Inspect status or run sourceRef sync from terminal
-node src/cli.js status
-node src/cli.js sync
 ```
 
 ## License
