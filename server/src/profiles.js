@@ -1,17 +1,17 @@
 import fs from "node:fs";
 import path from "node:path";
-import { globToRegExp } from "./policy.js";
+import { globMatch } from "./policy.js";
 
-export const BUILTIN_PROFILES = {
-  default: {
+export const BUILTIN_PROFILES = Object.freeze({
+  default: Object.freeze({
     description: "Balanced default mode with registry policies and lazy on-demand spawning.",
     readOnlyAll: false,
     prewarm: [],
     pinServers: [],
     pinTools: [],
     serverOverrides: {},
-  },
-  minimal: {
+  }),
+  minimal: Object.freeze({
     description: "Ultra-low RAM mode: sleeps all idle servers and avoids pre-warming.",
     readOnlyAll: false,
     sleepOthers: true,
@@ -19,24 +19,24 @@ export const BUILTIN_PROFILES = {
     pinServers: [],
     pinTools: [],
     serverOverrides: {},
-  },
-  "safe-readonly": {
+  }),
+  "safe-readonly": Object.freeze({
     description: "Enforces readOnly=true and SQL mutation guards globally across every MCP server.",
     readOnlyAll: true,
     prewarm: [],
     pinServers: [],
     pinTools: [],
     serverOverrides: {},
-  },
-  "reverse-eng": {
+  }),
+  "reverse-eng": Object.freeze({
     description: "Reverse engineering workspace: prioritizes and pins the REA server.",
     readOnlyAll: false,
     prewarm: ["rea"],
     pinServers: ["rea"],
     pinTools: [],
     serverOverrides: {},
-  },
-  "data-gcp": {
+  }),
+  "data-gcp": Object.freeze({
     description: "Data engineering safety mode: enforces readOnly + SQL mutation guard across all GCP data backends.",
     readOnlyAll: false,
     prewarm: [],
@@ -51,16 +51,16 @@ export const BUILTIN_PROFILES = {
       "*firestore*": { policy: { readOnly: true } },
       "*bigtable*": { policy: { readOnly: true } },
     },
-  },
-  "web-debug": {
+  }),
+  "web-debug": Object.freeze({
     description: "Frontend & browser debugging mode: prioritizes and pins Chrome DevTools.",
     readOnlyAll: false,
     prewarm: ["chrome-devtools"],
     pinServers: ["chrome-devtools"],
     pinTools: [],
     serverOverrides: {},
-  },
-};
+  }),
+});
 
 export function detectWorkspaceProfile(startDir) {
   if (!startDir) return null;
@@ -84,18 +84,51 @@ export function detectWorkspaceProfile(startDir) {
   return null;
 }
 
+function profileStrictnessScore(profileCfg) {
+  if (!profileCfg) return 0;
+  let score = 0;
+  if (profileCfg.readOnlyAll) score += 100;
+  for (const ov of Object.values(profileCfg.serverOverrides || {})) {
+    if (ov?.enabled === false) score += 10;
+    if (ov?.policy?.readOnly) score += 5;
+    if (ov?.policy?.denyTools?.length) score += 3;
+  }
+  return score;
+}
+
 export class ProfileManager {
   constructor({ registryStore, pool, audit, pinManager = null }) {
     this.registryStore = registryStore;
     this.pool = pool;
     this.audit = audit;
     this.pinManager = pinManager;
-    this.activeProfileName = registryStore.getData().activeProfile || "default";
+    const rawActive = registryStore.getData().activeProfile || "default";
+    this.activeProfileName = this.hasProfile(rawActive) ? rawActive : "default";
+    this._manualPins = new Set();
   }
 
   getAllProfiles() {
     const custom = this.registryStore.getData().profiles || {};
-    return { ...BUILTIN_PROFILES, ...custom };
+    const merged = Object.create(null);
+    for (const [k, v] of Object.entries(BUILTIN_PROFILES)) {
+      merged[k] = v;
+    }
+    for (const [k, v] of Object.entries(custom)) {
+      if (!v || typeof v !== "object") continue;
+      if (k === "safe-readonly") {
+        // Built-in security invariant: safe-readonly ALWAYS forces readOnlyAll=true
+        merged[k] = { ...v, readOnlyAll: true };
+      } else {
+        merged[k] = v;
+      }
+    }
+    return merged;
+  }
+
+  hasProfile(name) {
+    if (typeof name !== "string" || !name) return false;
+    const all = this.getAllProfiles();
+    return Object.prototype.hasOwnProperty.call(all, name);
   }
 
   listProfiles() {
@@ -114,25 +147,45 @@ export class ProfileManager {
 
   getActiveProfile() {
     const all = this.getAllProfiles();
-    const name = all[this.activeProfileName] ? this.activeProfileName : "default";
+    const name = Object.prototype.hasOwnProperty.call(all, this.activeProfileName)
+      ? this.activeProfileName
+      : "default";
     return { name, config: all[name] };
+  }
+
+  isDowngrade(targetName) {
+    const all = this.getAllProfiles();
+    if (!Object.prototype.hasOwnProperty.call(all, targetName)) return false;
+    const current = this.getActiveProfile().config;
+    const target = all[targetName];
+    if (current?.readOnlyAll && !target?.readOnlyAll) return true;
+    return profileStrictnessScore(target) < profileStrictnessScore(current);
+  }
+
+  recordManualPin(serverId, toolName) {
+    this._manualPins.add(`${serverId}/${toolName}`);
+  }
+
+  removeManualPin(serverId, toolName) {
+    this._manualPins.delete(`${serverId}/${toolName}`);
   }
 
   /**
    * Merge active profile overrides onto a server config.
-   * Security invariant: profiles can tighten guardrails (readOnly=true, add denyTools/askTools)
-   * and NEVER remove base config denyTools.
+   * Security invariant: profiles can ONLY tighten guardrails (disable enabled servers,
+   * enforce readOnly, append denyTools/askTools/argumentRules, intersect allowTools).
    */
   resolveEffectiveServerConfig(serverConfig) {
     if (!serverConfig) return null;
     const { config: profile } = this.getActiveProfile();
     if (!profile) return serverConfig;
 
-    let effective = {
+    const effective = {
       ...serverConfig,
       policy: {
         ...(serverConfig.policy || {}),
         allowTools: [...(serverConfig.policy?.allowTools || [])],
+        profileAllowTools: [],
         denyTools: [...(serverConfig.policy?.denyTools || [])],
         askTools: [...(serverConfig.policy?.askTools || [])],
         argumentRules: [...(serverConfig.policy?.argumentRules || [])],
@@ -145,14 +198,17 @@ export class ProfileManager {
     }
 
     for (const [pattern, override] of Object.entries(profile.serverOverrides || {})) {
-      if (!globToRegExp(pattern).test(serverConfig.id)) continue;
-      if (typeof override.enabled === "boolean") {
-        effective.enabled = override.enabled;
+      if (!override || typeof override !== "object") continue;
+      if (!globMatch(serverConfig.id, pattern)) continue;
+
+      // Tightening-only: profile can disable a server, NEVER re-enable a disabled base server
+      if (override.enabled === false) {
+        effective.enabled = false;
       }
-      if (typeof override.idleTimeoutSec === "number") {
+      if (typeof override.idleTimeoutSec === "number" && override.idleTimeoutSec >= 0) {
         effective.idleTimeoutSec = override.idleTimeoutSec;
       }
-      if (typeof override.memoizeTtlSec === "number") {
+      if (typeof override.memoizeTtlSec === "number" && override.memoizeTtlSec >= 0) {
         effective.memoizeTtlSec = override.memoizeTtlSec;
       }
       if (override.policy) {
@@ -164,8 +220,11 @@ export class ProfileManager {
         if (Array.isArray(override.policy.askTools)) {
           effective.policy.askTools = [...new Set([...effective.policy.askTools, ...override.policy.askTools])];
         }
+        // Intersect allowTools rather than overwriting base allowTools!
         if (Array.isArray(override.policy.allowTools) && override.policy.allowTools.length > 0) {
-          effective.policy.allowTools = override.policy.allowTools;
+          effective.policy.profileAllowTools = [
+            ...new Set([...effective.policy.profileAllowTools, ...override.policy.allowTools]),
+          ];
         }
         if (Array.isArray(override.policy.argumentRules)) {
           effective.policy.argumentRules = [...effective.policy.argumentRules, ...override.policy.argumentRules];
@@ -175,9 +234,22 @@ export class ProfileManager {
     return effective;
   }
 
+  resolveEffectiveRegistryData(data) {
+    const servers = Object.create(null);
+    for (const [id, cfg] of Object.entries(data.servers || {})) {
+      servers[id] = this.resolveEffectiveServerConfig(cfg);
+    }
+    return { ...data, servers };
+  }
+
+  applyBootState() {
+    const { config: profile } = this.getActiveProfile();
+    this.pool.setPinnedServers(profile?.pinServers || []);
+  }
+
   async setProfile(name, { prewarm = false, persist = false } = {}) {
     const all = this.getAllProfiles();
-    if (!all[name]) {
+    if (!Object.prototype.hasOwnProperty.call(all, name)) {
       throw new Error(`Unknown profile "${name}". Available: ${Object.keys(all).join(", ")}`);
     }
     const profile = all[name];
@@ -190,14 +262,21 @@ export class ProfileManager {
     }
 
     this.pool.setPinnedServers(profile.pinServers || []);
+    this.pool.clearMemoCache(null);
 
-    const slept = [];
+    // Sleep any running server newly disabled by the activated profile!
+    const sleptDisabled = await this.pool.reconcileWithRegistry();
+    const slept = [...sleptDisabled];
+
     if (profile.sleepOthers) {
       const keep = new Set([...(profile.prewarm || []), ...(profile.pinServers || [])]);
-      for (const status of this.pool.listStatuses()) {
-        if (status.state === "running" && status.inFlight === 0 && !keep.has(status.id)) {
-          await this.pool.sleep(status.id, `profile:${name}`);
-          slept.push(status.id);
+      for (const serverId of [...this.pool.entries.keys()]) {
+        if (keep.has(serverId)) continue;
+        const liveEntry = this.pool.entries.get(serverId);
+        // Re-check live inFlight right before sleeping to prevent mid-flight kills!
+        if (liveEntry && liveEntry.state === "running" && liveEntry.inFlight === 0) {
+          await this.pool.sleepEntry(serverId, liveEntry, `profile:${name}`);
+          slept.push(serverId);
         }
       }
     }
@@ -206,8 +285,8 @@ export class ProfileManager {
     const prewarmErrors = [];
     if (prewarm && Array.isArray(profile.prewarm)) {
       for (const serverId of profile.prewarm) {
-        const cfg = this.registryStore.getServer(serverId);
-        if (!cfg?.enabled) continue;
+        const effCfg = this.resolveEffectiveServerConfig(this.registryStore.getServer(serverId));
+        if (!effCfg?.enabled) continue;
         try {
           await this.pool.wake(serverId);
           prewarmed.push(serverId);
@@ -217,9 +296,10 @@ export class ProfileManager {
       }
     }
 
-    if (this.pinManager && Array.isArray(profile.pinTools)) {
+    if (this.pinManager) {
       const basePins = this.registryStore.getData().pinnedTools || [];
-      this.pinManager.syncPinned([...basePins, ...profile.pinTools]);
+      const desired = [...basePins, ...(profile.pinTools || []), ...this._manualPins];
+      this.pinManager.syncPinned(desired);
     }
 
     this.audit?.log("profile_activated", { profile: name, prewarmed, slept });
@@ -230,6 +310,7 @@ export class ProfileManager {
       slept,
       prewarmed,
       prewarmErrors,
+      pinnedTools: this.pinManager ? this.pinManager.listPinned() : [],
     };
   }
 }

@@ -1,44 +1,39 @@
 import fs from "node:fs";
 import path from "node:path";
-import { SemanticIndex, foldText, rrfFuse } from "./semantic.js";
+import { SemanticIndex, rrfFuse } from "./semantic.js";
 
-const DEFAULT_SYNONYM_GROUPS = [
-  ["anh", "chup", "screenshot", "capture", "snapshot", "screen", "image"],
-  ["mang", "network", "request", "http", "fetch", "headers", "endpoint"],
-  ["cham", "lag", "hieu", "nang", "performance", "trace", "profile", "lighthouse", "speed", "audit"],
-  ["loi", "debug", "console", "log", "error", "inspect", "devtools"],
-  ["truy", "van", "query", "sql", "select", "database", "db", "bang", "table"],
-  ["dich", "nguoc", "decompile", "disassemble", "reverse", "binary", "ghidra", "electron", "asar"],
-  ["du", "lieu", "data", "bigquery", "alloydb", "spanner", "cloudsql", "firestore", "bigtable", "gcs", "bucket", "dataform", "dataflow", "composer"],
-  ["thiet", "ke", "design", "figma", "ui", "component", "tokens"],
-  ["trinh", "duyet", "browser", "chrome", "page", "dom", "playwright"],
-  ["xoa", "delete", "remove", "drop", "destroy"],
-  ["tao", "create", "insert", "add", "new"],
-  ["sua", "cap", "nhat", "update", "edit", "patch", "modify"],
-  ["tim", "kiem", "search", "find", "lookup", "list"],
-  ["tai", "lieu", "doc", "docs", "document", "markdown", "wiki", "confluence"],
-  ["ma", "nguon", "code", "repo", "repository", "git", "github", "commit", "branch"],
+// Multi-word Vietnamese & English phrase mappings (matched before unigrams to avoid syllable collisions like "du lieu" vs "tai lieu")
+const PHRASE_SYNONYMS = [
+  ["chup anh", ["screenshot", "capture", "snapshot"]],
+  ["anh chup", ["screenshot", "capture", "snapshot"]],
+  ["hieu nang", ["performance", "trace", "profile", "lighthouse"]],
+  ["go loi", ["debug", "console", "trace", "inspect"]],
+  ["truy van", ["query", "sql", "select", "database"]],
+  ["dich nguoc", ["decompile", "disassemble", "reverse", "binary", "ghidra", "asar"]],
+  ["du lieu", ["data", "bigquery", "database", "sql", "table", "alloydb", "spanner", "firestore"]],
+  ["tai lieu", ["docs", "document", "markdown", "wiki", "confluence", "readme"]],
+  ["thiet ke", ["design", "figma", "component", "tokens"]],
+  ["trinh duyet", ["browser", "chrome", "page", "dom", "playwright"]],
+  ["ma nguon", ["code", "repo", "repository", "git", "github"]],
+  ["cap nhat", ["update", "edit", "patch", "modify"]],
+  ["tim kiem", ["search", "find", "lookup", "list"]],
 ];
 
-function buildSynonymLookup(customSynonyms = {}) {
-  const map = new Map();
-  const addGroup = (words) => {
-    const clean = [...new Set(words.map((w) => foldText(w)).filter((w) => w.length >= 2 && !w.includes(" ")))];
-    for (const w of clean) {
-      const existing = map.get(w) || new Set();
-      for (const peer of clean) {
-        if (peer !== w) existing.add(peer);
-      }
-      map.set(w, existing);
-    }
-  };
-  for (const group of DEFAULT_SYNONYM_GROUPS) addGroup(group);
-  for (const [k, vals] of Object.entries(customSynonyms || {})) {
-    const arr = Array.isArray(vals) ? [k, ...vals] : [k, String(vals)];
-    addGroup(arr);
-  }
-  return map;
-}
+const SINGLE_SYNONYM_GROUPS = [
+  ["screenshot", "capture", "snapshot"],
+  ["mang", "network", "request", "http", "headers"],
+  ["cham", "lag", "performance", "trace", "lighthouse"],
+  ["debug", "console", "devtools", "inspect"],
+  ["sql", "query", "database", "table", "bang"],
+  ["decompile", "disassemble", "reverse", "binary", "ghidra", "electron", "asar"],
+  ["bigquery", "alloydb", "spanner", "cloudsql", "firestore", "bigtable", "gcs", "dataform", "dataflow", "composer"],
+  ["figma", "design", "tokens"],
+  ["browser", "chrome", "dom", "playwright"],
+  ["xoa", "delete", "remove", "drop"],
+  ["tao", "create", "insert"],
+  ["sua", "update", "edit", "patch"],
+  ["git", "github", "commit", "branch"],
+];
 
 export function foldAccents(text) {
   if (!text) return "";
@@ -53,6 +48,7 @@ export function tokenize(text) {
   if (!text) return [];
   const normalized = foldAccents(String(text))
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
     .replace(/[^a-zA-Z0-9]+/g, " ")
     .toLowerCase()
     .trim();
@@ -60,9 +56,26 @@ export function tokenize(text) {
   return normalized.split(/\s+/).filter((t) => t.length >= 2);
 }
 
-/**
- * Bounded Damerau-Levenshtein distance (fast early exit if > maxDist).
- */
+function buildSingleSynonymLookup(customSynonyms = {}) {
+  const map = new Map();
+  const addGroup = (words) => {
+    const clean = [...new Set(words.flatMap((w) => tokenize(w)))];
+    for (const w of clean) {
+      const existing = map.get(w) || new Set();
+      for (const peer of clean) {
+        if (peer !== w) existing.add(peer);
+      }
+      map.set(w, existing);
+    }
+  };
+  for (const group of SINGLE_SYNONYM_GROUPS) addGroup(group);
+  for (const [k, vals] of Object.entries(customSynonyms || {})) {
+    const arr = Array.isArray(vals) ? [k, ...vals] : [k, String(vals)];
+    addGroup(arr);
+  }
+  return map;
+}
+
 export function boundedEditDistance(a, b, maxDist = 2) {
   if (a === b) return 0;
   const la = a.length;
@@ -91,8 +104,8 @@ export function boundedEditDistance(a, b, maxDist = 2) {
   return dp[la][lb];
 }
 
-export function expandQueryTokens(qTokens, customSynonyms = {}) {
-  const synMap = buildSynonymLookup(customSynonyms);
+export function expandQueryTokens(qTokens, customSynonyms = {}, rawQuery = "") {
+  const synMap = buildSingleSynonymLookup(customSynonyms);
   const weighted = [];
   const seen = new Set();
   for (const qt of qTokens) {
@@ -101,6 +114,20 @@ export function expandQueryTokens(qTokens, customSynonyms = {}) {
       seen.add(qt);
     }
   }
+
+  // Match multi-word phrases first (higher precision for Vietnamese bigrams!)
+  const foldedPhrase = foldAccents(String(rawQuery || qTokens.join(" "))).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  for (const [phrase, targets] of PHRASE_SYNONYMS) {
+    if (foldedPhrase.includes(phrase)) {
+      for (const target of targets) {
+        if (!seen.has(target)) {
+          weighted.push({ token: target, weight: 0.65, isSynonym: true });
+          seen.add(target);
+        }
+      }
+    }
+  }
+
   for (const qt of qTokens) {
     const peers = synMap.get(qt);
     if (!peers) continue;
@@ -123,19 +150,19 @@ export function summarizeText(text, maxLen = 160) {
   return `${singleLine.slice(0, maxLen - 1).trimEnd()}…`;
 }
 
-/**
- * Minify JSON inputSchema for token-efficient 1-hop `includeSchema: true` discovery.
- */
 export function minifySchema(schema, depth = 0) {
   if (!schema || typeof schema !== "object" || depth > 4) return schema;
   const out = {};
   if (schema.type) out.type = schema.type;
+  if (schema.nullable === true) out.nullable = true;
   if (schema.description) out.description = summarizeText(schema.description, 100);
   if (Array.isArray(schema.enum)) out.enum = schema.enum.slice(0, 20);
   if (Array.isArray(schema.required) && schema.required.length > 0) out.required = schema.required;
   if (schema.default !== undefined) out.default = schema.default;
   if (schema.additionalProperties === false) out.additionalProperties = false;
   if (schema.items) out.items = minifySchema(schema.items, depth + 1);
+  if (Array.isArray(schema.anyOf)) out.anyOf = schema.anyOf.slice(0, 6).map((s) => minifySchema(s, depth + 1));
+  if (Array.isArray(schema.oneOf)) out.oneOf = schema.oneOf.slice(0, 6).map((s) => minifySchema(s, depth + 1));
   if (schema.properties && typeof schema.properties === "object") {
     out.properties = {};
     for (const [k, v] of Object.entries(schema.properties)) {
@@ -145,9 +172,22 @@ export function minifySchema(schema, depth = 0) {
   return out;
 }
 
-function checkType(value, expectedType) {
+function stableEqual(a, b) {
+  if (a === b) return true;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    try {
+      return JSON.stringify(a) === JSON.stringify(b);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function checkType(value, expectedType, nullable = false) {
+  if (value === null && nullable) return true;
   if (Array.isArray(expectedType)) {
-    return expectedType.some((t) => checkType(value, t));
+    return expectedType.some((t) => checkType(value, t, nullable));
   }
   if (expectedType === "null") return value === null;
   if (expectedType === "array") return Array.isArray(value);
@@ -160,29 +200,41 @@ function checkType(value, expectedType) {
 }
 
 /**
- * 0ms client-side JSON Schema validator. Catches missing required args, wrong types,
- * enum violations, and numeric/string bounds BEFORE waking a sleeping MCP server.
- * Gracefully skips complex combinators (anyOf/oneOf/allOf/$ref) to prevent false rejections.
+ * 0ms client-side JSON Schema validator. Gracefully skips complex combinators
+ * ($ref/anyOf/oneOf/allOf/not/if/then/else/dependentSchemas) so valid schemas are never falsely rejected.
  */
 export function validateToolArgs(schema, args, fieldPath = "$", depth = 0) {
   const errors = [];
   if (!schema || typeof schema !== "object" || depth > 6) {
     return { valid: true, errors };
   }
-  if (schema.$ref || schema.anyOf || schema.oneOf || schema.allOf) {
+  if (
+    schema.$ref ||
+    schema.anyOf ||
+    schema.oneOf ||
+    schema.allOf ||
+    schema.not ||
+    schema.if ||
+    schema.then ||
+    schema.else ||
+    schema.dependentSchemas
+  ) {
     return { valid: true, errors };
   }
 
   const val = args;
-  if (schema.type && val !== undefined && !checkType(val, schema.type)) {
+  const nullable = schema.nullable === true;
+  if (schema.type && val !== undefined && !checkType(val, schema.type, nullable)) {
     const expected = Array.isArray(schema.type) ? schema.type.join("|") : schema.type;
     const actual = val === null ? "null" : Array.isArray(val) ? "array" : typeof val;
     errors.push(`${fieldPath}: expected ${expected}, got ${actual}`);
     return { valid: false, errors };
   }
 
-  if (Array.isArray(schema.enum) && val !== undefined && !schema.enum.includes(val)) {
-    errors.push(`${fieldPath}: must be one of [${schema.enum.slice(0, 10).join(", ")}]`);
+  if (Array.isArray(schema.enum) && val !== undefined && !(val === null && nullable)) {
+    if (!schema.enum.some((opt) => stableEqual(opt, val))) {
+      errors.push(`${fieldPath}: must be one of [${schema.enum.slice(0, 10).map((x) => String(x)).join(", ")}]`);
+    }
   }
 
   if (typeof val === "string") {
@@ -219,16 +271,15 @@ export function validateToolArgs(schema, args, fieldPath = "$", depth = 0) {
       }
     }
     const props = schema.properties && typeof schema.properties === "object" ? schema.properties : null;
-    if (props) {
-      for (const [k, v] of Object.entries(val)) {
-        if (Object.prototype.hasOwnProperty.call(props, k)) {
-          if (v !== undefined) {
-            const sub = validateToolArgs(props[k], v, `${fieldPath}.${k}`, depth + 1);
-            errors.push(...sub.errors);
-          }
-        } else if (schema.additionalProperties === false) {
-          errors.push(`${fieldPath}.${k}: unknown property (additionalProperties=false)`);
+    const enforceAdditional = schema.additionalProperties === false && !schema.patternProperties;
+    for (const [k, v] of Object.entries(val)) {
+      if (props && Object.prototype.hasOwnProperty.call(props, k)) {
+        if (v !== undefined) {
+          const sub = validateToolArgs(props[k], v, `${fieldPath}.${k}`, depth + 1);
+          errors.push(...sub.errors);
         }
+      } else if (enforceAdditional) {
+        errors.push(`${fieldPath}.${k}: unknown property (additionalProperties=false)`);
       }
     }
   }
@@ -250,7 +301,7 @@ function normalizeToolEntry(raw) {
 export class ToolCatalog {
   constructor(cachePath) {
     this.cachePath = cachePath;
-    this.servers = new Map(); // serverId -> { source, updatedAt, tools: Map<toolName, entry> }
+    this.servers = new Map();
     const embedCachePath = cachePath ? path.join(path.dirname(cachePath), "embeddings-cache.json") : null;
     this.semantic = new SemanticIndex({ cachePath: embedCachePath });
   }
@@ -272,7 +323,7 @@ export class ToolCatalog {
           });
         }
       } catch {
-        // Ignore corrupt cache and rebuild from seed directories
+        // Ignore corrupt cache
       }
     }
 
@@ -292,13 +343,20 @@ export class ToolCatalog {
         }
       }
     }
-    if (seededAny) {
-      this.persist();
-    }
+    if (seededAny) this.persist();
   }
 
   reseedFromRegistry(registryData) {
+    const activeIds = new Set(Object.keys(registryData.servers || {}));
+    for (const serverId of [...this.servers.keys()]) {
+      if (!activeIds.has(serverId)) {
+        this.servers.delete(serverId);
+      }
+    }
     for (const [serverId, cfg] of Object.entries(registryData.servers || {})) {
+      const existing = this.servers.get(serverId);
+      // Do NOT clobber richer live schemas (which carry MCP annotations!) with static seed files
+      if (existing && existing.source === "live" && existing.tools.size > 0) continue;
       if (cfg.seedSchemaDir && fs.existsSync(cfg.seedSchemaDir)) {
         const seeded = this._readSeedDirectory(cfg.seedSchemaDir);
         if (seeded.size > 0) {
@@ -311,6 +369,12 @@ export class ToolCatalog {
       }
     }
     this.persist();
+  }
+
+  removeServer(serverId) {
+    const deleted = this.servers.delete(serverId);
+    if (deleted) this.persist();
+    return deleted;
   }
 
   _readSeedDirectory(dirPath) {
@@ -346,7 +410,7 @@ export class ToolCatalog {
   persist() {
     if (!this.cachePath) return;
     try {
-      fs.mkdirSync(path.dirname(this.cachePath), { recursive: true });
+      fs.mkdirSync(path.dirname(this.cachePath), { recursive: true, mode: 0o700 });
       const payload = { version: 2, servers: {} };
       for (const [serverId, entry] of this.servers.entries()) {
         payload.servers[serverId] = {
@@ -389,7 +453,7 @@ export class ToolCatalog {
     };
   }
 
-  estimateTokenSavings(registryData, exposedMetaToolTokens = 1400) {
+  estimateTokenSavings(registryData, exposedMetaToolTokens = 1450, pinnedTools = []) {
     let totalTools = 0;
     let totalChars = 0;
     const perServer = {};
@@ -408,43 +472,36 @@ export class ToolCatalog {
         estimatedTokens: Math.ceil(sChars / 4),
       };
     }
+
+    let pinnedTokens = 0;
+    for (const pin of pinnedTools || []) {
+      const t = this.getTool(pin.server, pin.tool);
+      if (t) pinnedTokens += Math.ceil(JSON.stringify(t).length / 4);
+    }
+
+    const effectiveExposedTokens = exposedMetaToolTokens + pinnedTokens;
     const totalManagedTokens = Math.ceil(totalChars / 4);
-    const savedTokensPerTurn = Math.max(0, totalManagedTokens - exposedMetaToolTokens);
+    const savedTokensPerTurn = Math.max(0, totalManagedTokens - effectiveExposedTokens);
     const savedPercent =
       totalManagedTokens > 0 ? Number(((savedTokensPerTurn / totalManagedTokens) * 100).toFixed(1)) : 0;
     return {
       totalManagedTools: totalTools,
       totalManagedTokens,
-      exposedMetaToolTokens,
+      exposedMetaToolTokens: effectiveExposedTokens,
       savedTokensPerTurn,
       savedPercent,
       perServer,
     };
   }
 
-  search(
-    registryData,
-    {
-      query,
-      server,
-      includeDisabled = false,
-      limit = 8,
-      includeSchema = false,
-      topSchemas = 3,
-      mode = "hybrid",
-      usageStats = null,
-    } = {}
-  ) {
-    const qTokens = tokenize(query);
+  _collectDocs(registryData, { server, includeDisabled }) {
     const docs = [];
-
     for (const [serverId, cfg] of Object.entries(registryData.servers || {})) {
       if (server && serverId !== server) continue;
       if (!includeDisabled && !cfg.enabled) continue;
       const entry = this.servers.get(serverId);
       const serverTokens = tokenize(`${serverId} ${cfg.description} ${(cfg.tags || []).join(" ")}`);
 
-      // Zero-blindspot: surface unprobed enabled servers that have 0 cached tools!
       if (!entry || entry.tools.size === 0) {
         const allTokens = [...serverTokens, ...serverTokens, ...serverTokens];
         docs.push({
@@ -453,7 +510,7 @@ export class ToolCatalog {
           serverId,
           cfg,
           tool: null,
-          nameLower: serverId.toLowerCase(),
+          nameLower: foldAccents(serverId).toLowerCase(),
           nameTokens: tokenize(serverId),
           serverTokens,
           allTokens,
@@ -491,23 +548,21 @@ export class ToolCatalog {
         });
       }
     }
+    return docs;
+  }
 
-    if (docs.length === 0) return [];
-    if (qTokens.length === 0) {
-      return docs.slice(0, limit).map((d, idx) => this._formatMatch(d, 1, includeSchema && idx < topSchemas));
-    }
-
+  _scoreBm25(docs, registryData, { query, usageStats }) {
+    const qTokens = tokenize(query);
     const customSynonyms = registryData.search?.synonyms || {};
-    const expandedQuery = expandQueryTokens(qTokens, customSynonyms);
+    const expandedQuery = expandQueryTokens(qTokens, customSynonyms, query);
 
-    // BM25 computation with prefix + bounded fuzzy + bilingual synonym support
     const N = docs.length;
-    const avgdl = docs.reduce((acc, d) => acc + d.allTokens.length, 0) / Math.max(N, 1);
+    const avgdl = docs.reduce((acc, d) => acc + d.allTokens.length, 0) / Math.max(N, 1) || 1;
     const df = new Map();
 
     for (const qItem of expandedQuery) {
       const qt = qItem.token;
-      const maxEdit = !qItem.isSynonym && qt.length >= 8 ? 2 : !qItem.isSynonym && qt.length >= 4 ? 1 : 0;
+      const maxEdit = !qItem.isSynonym && qt.length >= 9 ? 2 : !qItem.isSynonym && qt.length >= 5 ? 1 : 0;
       let count = 0;
       for (const d of docs) {
         if (
@@ -538,7 +593,7 @@ export class ToolCatalog {
       const dl = d.allTokens.length || 1;
       for (const qItem of expandedQuery) {
         const qt = qItem.token;
-        const maxEdit = !qItem.isSynonym && qt.length >= 8 ? 2 : !qItem.isSynonym && qt.length >= 4 ? 1 : 0;
+        const maxEdit = !qItem.isSynonym && qt.length >= 9 ? 2 : !qItem.isSynonym && qt.length >= 5 ? 1 : 0;
         let tf = 0;
         for (const tok of d.allTokens) {
           if (tok === qt) {
@@ -563,17 +618,14 @@ export class ToolCatalog {
         score += 8;
       }
 
-      const nameHits = qTokens.filter((qt) =>
-        d.nameTokens.some(
-          (nt) =>
-            nt === qt ||
-            (qt.length >= 3 && nt.startsWith(qt)) ||
-            (qt.length >= 4 && boundedEditDistance(nt, qt, 1) <= 1)
-        )
-      ).length;
-      score += nameHits * 2.5;
+      for (const qt of qTokens) {
+        if (d.nameTokens.some((nt) => nt === qt || (qt.length >= 3 && nt.startsWith(qt)))) {
+          score += 2.5;
+        } else if (qt.length >= 5 && d.nameTokens.some((nt) => boundedEditDistance(nt, qt, 1) <= 1)) {
+          score += 0.6;
+        }
+      }
 
-      // Personal telemetry recency/frequency boost (log-dampened, only if lexical match > 0)
       if (score > 0 && telemetryEnabled && usageStats?.byTool && !d.isUnprobedServer) {
         const stat = usageStats.byTool.get(d.id);
         if (stat && stat.calls > 0) {
@@ -589,43 +641,81 @@ export class ToolCatalog {
     }
 
     bm25Scored.sort((a, bItem) => bItem.score - a.score || a.id.localeCompare(bItem.id));
+    return { bm25Scored, byId };
+  }
 
-    // Hybrid RRF fusion with local-ngram semantic vector ranking when enabled
+  _mergeHybrid(bm25Scored, semanticRanked, byId, { limit, includeSchema, topSchemas }) {
+    const bm25Top = bm25Scored.slice(0, Math.max(limit * 3, 20));
+    const semTop = semanticRanked.slice(0, Math.max(limit * 3, 20));
+
+    if (bm25Top.length === 0) {
+      return semTop
+        .filter((item) => item.score >= 0.22)
+        .slice(0, limit)
+        .map((item, idx) =>
+          this._formatMatch(byId.get(item.id), Number((item.score * 5).toFixed(2)), includeSchema && idx < topSchemas)
+        );
+    }
+
+    if (semTop.length === 0) {
+      return bm25Top
+        .slice(0, limit)
+        .map((item, idx) =>
+          this._formatMatch(item.doc, Number(item.score.toFixed(2)), includeSchema && idx < topSchemas)
+        );
+    }
+
+    const bm25ScoreMap = new Map(bm25Top.map((x) => [x.id, x.score]));
+    const semScoreMap = new Map(semTop.map((x) => [x.id, x.score]));
+    const rrf = rrfFuse([bm25Top, semTop], { k: 60, weights: [1.35, 0.65] });
+    const merged = [...rrf.entries()]
+      .map(([id, rrfScore]) => {
+        const bm25Val = bm25ScoreMap.get(id) || 0;
+        const semVal = semScoreMap.get(id) || 0;
+        if (bm25Val === 0 && semVal < 0.22) return null;
+        const combined = bm25Val > 0 ? bm25Val + rrfScore * 20 : semVal * 4.5 + rrfScore * 15;
+        return { id, doc: byId.get(id), score: combined };
+      })
+      .filter((x) => x && x.doc)
+      .sort((a, bItem) => bItem.score - a.score || a.id.localeCompare(bItem.id));
+
+    return merged
+      .slice(0, limit)
+      .map((item, idx) =>
+        this._formatMatch(item.doc, Number(item.score.toFixed(2)), includeSchema && idx < topSchemas)
+      );
+  }
+
+  search(
+    registryData,
+    {
+      query = "",
+      server,
+      includeDisabled = false,
+      limit = 8,
+      includeSchema = false,
+      topSchemas = 3,
+      mode = "hybrid",
+      usageStats = null,
+    } = {}
+  ) {
+    const docs = this._collectDocs(registryData, { server, includeDisabled });
+    if (docs.length === 0) return [];
+
+    const trimmed = String(query || "").trim();
+    if (trimmed === "") {
+      return docs.slice(0, limit).map((d, idx) => this._formatMatch(d, 1, includeSchema && idx < topSchemas));
+    }
+
+    const qTokens = tokenize(trimmed);
+    if (qTokens.length === 0) return [];
+
+    const { bm25Scored, byId } = this._scoreBm25(docs, registryData, { query: trimmed, usageStats });
     const semanticEnabled = mode === "hybrid" && registryData.search?.semantic?.enabled !== false;
     if (semanticEnabled) {
       const semanticItems = docs.map((d) => ({ id: d.id, text: d.semanticText }));
-      const semanticRanked = this.semantic.rankLocal(query, semanticItems).slice(0, Math.max(limit * 3, 20));
-      const bm25Top = bm25Scored.slice(0, Math.max(limit * 3, 20));
-
-      if (bm25Top.length === 0 && semanticRanked.length > 0) {
-        // Semantic rescue when pure lexical missed completely!
-        return semanticRanked
-          .slice(0, limit)
-          .map((item, idx) =>
-            this._formatMatch(byId.get(item.id), Number((item.score * 5).toFixed(2)), includeSchema && idx < topSchemas)
-          );
-      }
-
-      if (bm25Top.length > 0 && semanticRanked.length > 0) {
-        const bm25ScoreMap = new Map(bm25Top.map((x) => [x.id, x.score]));
-        const semScoreMap = new Map(semanticRanked.map((x) => [x.id, x.score]));
-        const rrf = rrfFuse([bm25Top, semanticRanked], { k: 60, weights: [1.35, 0.65] });
-        const merged = [...rrf.entries()]
-          .map(([id, rrfScore]) => {
-            const bm25Val = bm25ScoreMap.get(id) || 0;
-            const semVal = semScoreMap.get(id) || 0;
-            // Preserve exact/strong BM25 ranking dominance while rewarding semantic reinforcement
-            const combined = bm25Val > 0 ? bm25Val + rrfScore * 20 : semVal * 4.5 + rrfScore * 15;
-            return { id, doc: byId.get(id), score: combined };
-          })
-          .filter((x) => x.doc && x.score > 0.5)
-          .sort((a, bItem) => bItem.score - a.score || a.id.localeCompare(bItem.id));
-        return merged
-          .slice(0, limit)
-          .map((item, idx) =>
-            this._formatMatch(item.doc, Number(item.score.toFixed(2)), includeSchema && idx < topSchemas)
-          );
-      }
+      const semanticRanked = this.semantic.rankLocal(trimmed, semanticItems);
+      return this._mergeHybrid(bm25Scored, semanticRanked, byId, { limit, includeSchema, topSchemas });
     }
 
     return bm25Scored
@@ -633,6 +723,40 @@ export class ToolCatalog {
       .map((item, idx) =>
         this._formatMatch(item.doc, Number(item.score.toFixed(2)), includeSchema && idx < topSchemas)
       );
+  }
+
+  async searchAsync(registryData, options = {}) {
+    const semCfg = registryData.search?.semantic;
+    if (semCfg) {
+      this.semantic.configure(semCfg);
+    }
+    const {
+      query = "",
+      server,
+      includeDisabled = false,
+      limit = 8,
+      includeSchema = false,
+      topSchemas = 3,
+      mode = "hybrid",
+      usageStats = null,
+    } = options;
+
+    if (mode !== "hybrid" || semCfg?.enabled === false || semCfg?.provider !== "ollama") {
+      return this.search(registryData, options);
+    }
+
+    const docs = this._collectDocs(registryData, { server, includeDisabled });
+    if (docs.length === 0) return [];
+    const trimmed = String(query || "").trim();
+    if (trimmed === "") {
+      return docs.slice(0, limit).map((d, idx) => this._formatMatch(d, 1, includeSchema && idx < topSchemas));
+    }
+    if (tokenize(trimmed).length === 0) return [];
+
+    const { bm25Scored, byId } = this._scoreBm25(docs, registryData, { query: trimmed, usageStats });
+    const semanticItems = docs.map((d) => ({ id: d.id, text: d.semanticText }));
+    const semanticRanked = await this.semantic.rankHybridAsync(trimmed, semanticItems);
+    return this._mergeHybrid(bm25Scored, semanticRanked, byId, { limit, includeSchema, topSchemas });
   }
 
   _formatMatch(doc, score, withSchema = false) {

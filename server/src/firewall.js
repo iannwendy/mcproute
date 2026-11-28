@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { scrubSecretValues } from "./audit.js";
 
 function safeSlug(str) {
   return String(str || "unknown")
@@ -9,23 +10,35 @@ function safeSlug(str) {
     .slice(0, 40);
 }
 
-function pruneSpillDir(spillDir, maxFiles) {
-  if (!maxFiles || maxFiles <= 0) return;
+function pruneSpillDir(spillDir, maxFiles, maxAgeHours = 24, keepPath = null) {
   try {
+    const now = Date.now();
+    const maxAgeMs = maxAgeHours > 0 ? maxAgeHours * 3600 * 1000 : 0;
     const entries = fs
       .readdirSync(spillDir, { withFileTypes: true })
       .filter((e) => e.isFile() && e.name.endsWith(".txt"))
       .map((e) => {
         const full = path.join(spillDir, e.name);
-        return { full, mtimeMs: fs.statSync(full).mtimeMs };
+        return { full, name: e.name, mtimeMs: fs.statSync(full).mtimeMs };
       })
-      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+      .sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
 
-    for (const old of entries.slice(maxFiles)) {
-      try {
-        fs.unlinkSync(old.full);
-      } catch {
-        // ignore race
+    let kept = 0;
+    for (const item of entries) {
+      if (keepPath && item.full === keepPath) {
+        kept += 1;
+        continue;
+      }
+      const tooOld = maxAgeMs > 0 && now - item.mtimeMs > maxAgeMs;
+      const overCap = maxFiles > 0 && kept >= maxFiles;
+      if (tooOld || overCap) {
+        try {
+          fs.unlinkSync(item.full);
+        } catch {
+          // ignore race
+        }
+      } else {
+        kept += 1;
       }
     }
   } catch {
@@ -33,10 +46,37 @@ function pruneSpillDir(spillDir, maxFiles) {
   }
 }
 
+function ensureSecureSpillDir(spillDir) {
+  fs.mkdirSync(spillDir, { recursive: true, mode: 0o700 });
+  const stat = fs.lstatSync(spillDir);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`Unsafe spillDir "${spillDir}": must be a real directory, not a symlink.`);
+  }
+  try {
+    fs.chmodSync(spillDir, 0o700);
+  } catch {
+    // ignore on platforms without POSIX chmod
+  }
+}
+
+function sliceHeadByLinesAndChars(text, maxChars, maxLines) {
+  const byChars = text.slice(0, maxChars);
+  const lines = byChars.split(/\r?\n/);
+  if (lines.length <= maxLines) return byChars;
+  return lines.slice(0, maxLines).join("\n");
+}
+
+function sliceTailByLinesAndChars(text, maxChars, maxLines) {
+  const byChars = text.slice(Math.max(0, text.length - maxChars));
+  const lines = byChars.split(/\r?\n/);
+  if (lines.length <= maxLines) return byChars;
+  return lines.slice(-maxLines).join("\n");
+}
+
 /**
  * Context Firewall: protects the agent's context window from massive MCP outputs
- * (e.g. DOM dumps, network traces, decompiled binaries) by spilling the full body
- * to a 0600 file and returning a concise head+tail preview with exact file path.
+ * by spilling full text/resource payloads to a 0600 file (scrubbed by default)
+ * and returning a concise head+tail preview. Never fails a succeeded tool call if disk write fails.
  */
 export function applyOutputGuard(
   result,
@@ -46,54 +86,89 @@ export function applyOutputGuard(
     return { result, spilled: false };
   }
   const content = Array.isArray(result.content) ? result.content : [];
-  const textBlocks = content.filter((b) => b && b.type === "text" && typeof b.text === "string");
-  if (textBlocks.length === 0) {
+  const textParts = [];
+  const preservedNonText = [];
+
+  for (const block of content) {
+    if (block && block.type === "text" && typeof block.text === "string") {
+      textParts.push(block.text);
+    } else if (block && block.type === "resource" && typeof block.resource?.text === "string") {
+      textParts.push(`[Resource ${block.resource.uri || ""}]\n${block.resource.text}`);
+    } else {
+      preservedNonText.push(block);
+    }
+  }
+
+  if (textParts.length === 0) {
     return { result, spilled: false };
   }
 
-  const combinedText = textBlocks.map((b) => b.text).join("\n\n");
-  const totalChars = combinedText.length;
-  const totalLines = combinedText.split(/\r?\n/).length;
+  const combinedRaw = textParts.join("\n\n");
+  const totalChars = combinedRaw.length;
+  const totalLines = combinedRaw.split(/\r?\n/).length;
 
-  const maxChars = maxOutputChars || config.maxChars || 16000;
-  const maxLines = config.maxLines || 300;
+  const hasExplicitCharLimit = typeof maxOutputChars === "number" && maxOutputChars > 0;
+  const maxChars = hasExplicitCharLimit ? maxOutputChars : (config.maxChars || 16000);
+  const maxLines = hasExplicitCharLimit ? Math.max(config.maxLines || 300, Math.ceil(maxChars / 20)) : (config.maxLines || 300);
+
   if (totalChars <= maxChars && totalLines <= maxLines) {
     return { result, spilled: false };
   }
 
-  const spillDir = config.spillDir || path.join(os.homedir(), ".mcproute", "spill");
-  fs.mkdirSync(spillDir, { recursive: true, mode: 0o700 });
+  const headCharBudget = Math.min(config.previewHeadChars ?? 4000, Math.floor(maxChars * 0.65));
+  const tailCharBudget = Math.min(config.previewTailChars ?? 1500, Math.floor(maxChars * 0.25));
+  const headLineBudget = Math.max(20, Math.floor(maxLines * 0.45));
+  const tailLineBudget = Math.max(10, Math.floor(maxLines * 0.2));
 
-  const ts = new Date().toISOString().replace(/[:.]/g, "-");
-  const rand = crypto.randomBytes(4).toString("hex");
-  const filename = `${ts}-${safeSlug(serverId)}-${safeSlug(toolName)}-${rand}.txt`;
-  const spillPath = path.join(spillDir, filename);
-
-  fs.writeFileSync(spillPath, combinedText, { mode: 0o600 });
-  pruneSpillDir(spillDir, config.maxSpillFiles ?? 100);
-
-  const headLen = Math.min(config.previewHeadChars ?? 4000, Math.floor(maxChars * 0.65));
-  const tailLen = Math.min(config.previewTailChars ?? 1500, Math.floor(maxChars * 0.25));
-  const head = combinedText.slice(0, headLen);
-  const tail = totalChars > headLen + tailLen ? combinedText.slice(totalChars - tailLen) : "";
+  const head = sliceHeadByLinesAndChars(combinedRaw, headCharBudget, headLineBudget);
+  const tail =
+    totalChars > head.length + tailCharBudget
+      ? sliceTailByLinesAndChars(combinedRaw, tailCharBudget, tailLineBudget)
+      : "";
   const omittedChars = Math.max(0, totalChars - head.length - tail.length);
 
-  const notice = [
-    "",
-    `--- [mcproute Context Firewall] ---`,
-    `Full output (${totalChars.toLocaleString()} chars, ${totalLines.toLocaleString()} lines; ~${Math.ceil(totalChars / 4).toLocaleString()} tokens) exceeded guard limit and was saved to:`,
-    `  ${spillPath}`,
-    `Omitted ${omittedChars.toLocaleString()} middle chars. Use read_file(StartLine/EndLine) or grep on the spill path, or re-call with rawOutput: true.`,
-    `-----------------------------------`,
-    "",
-  ].join("\n");
+  // Avoid inflating tiny multi-line outputs when nothing is actually omitted
+  if (omittedChars === 0 && totalChars <= 2000) {
+    return { result, spilled: false };
+  }
 
+  const spillDir = config.spillDir || path.join(os.homedir(), ".mcproute", "spill");
+  const spillPayload = config.scrubSecrets === false ? combinedRaw : scrubSecretValues(combinedRaw);
+  let spillPath = null;
+  let writeWarning = null;
+
+  try {
+    ensureSecureSpillDir(spillDir);
+    const ts = new Date().toISOString().replace(/[:.]/g, "-");
+    const rand = crypto.randomBytes(8).toString("hex");
+    const filename = `${ts}-${safeSlug(serverId)}-${safeSlug(toolName)}-${rand}.txt`;
+    spillPath = path.join(spillDir, filename);
+    fs.writeFileSync(spillPath, spillPayload, { mode: 0o600, flag: "wx" });
+    pruneSpillDir(spillDir, config.maxSpillFiles ?? 100, config.maxSpillAgeHours ?? 24, spillPath);
+  } catch (err) {
+    spillPath = null;
+    writeWarning = `Spill file write skipped (${err?.message || err}); returning truncated inline preview.`;
+  }
+
+  const noticeLines = [
+    "",
+    "--- [mcproute Context Firewall] ---",
+    `Full output (${totalChars.toLocaleString()} chars, ${totalLines.toLocaleString()} lines; ~${Math.ceil(totalChars / 4).toLocaleString()} tokens) exceeded guard limit.`,
+  ];
+  if (spillPath) {
+    noticeLines.push(`Saved full output to: ${spillPath}`);
+    noticeLines.push(`Omitted ${omittedChars.toLocaleString()} middle chars. Use read_file(StartLine/EndLine) or grep on the spill path, or re-call with rawOutput: true.`);
+  } else {
+    noticeLines.push(writeWarning);
+  }
+  noticeLines.push("-----------------------------------", "");
+
+  const notice = noticeLines.join("\n");
   const previewText = tail ? `${head}\n${notice}\n${tail}` : `${head}\n${notice}`;
 
-  const nonTextBlocks = content.filter((b) => !(b && b.type === "text" && typeof b.text === "string"));
   const guardedResult = {
     ...result,
-    content: [{ type: "text", text: previewText }, ...nonTextBlocks],
+    content: [{ type: "text", text: previewText }, ...preservedNonText],
   };
 
   audit?.log("output_spilled", {
@@ -102,7 +177,7 @@ export function applyOutputGuard(
     totalChars,
     totalLines,
     savedTokensEstimate: Math.ceil(omittedChars / 4),
-    spillPath,
+    ...(spillPath ? { spillPath } : { writeWarning }),
   });
 
   return {

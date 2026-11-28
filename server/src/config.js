@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,6 +14,39 @@ const DEFAULT_PATH_SEGMENTS = [
   "/sbin",
 ];
 
+// Safe allowlist of base host env vars forwarded to child MCP processes
+// (prevents leaking host API keys, daemon tokens, NODE_OPTIONS, DYLD_INSERT_LIBRARIES)
+const SAFE_BASE_ENV_EXACT = new Set([
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "LANG",
+  "TERM",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "TZ",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "NODE_EXTRA_CA_CERTS",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+]);
+
+const SAFE_BASE_ENV_PREFIXES = ["LC_", "XDG_"];
+
+const DANGEROUS_ENV_RE = /^(NODE_OPTIONS|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_|BASH_FUNC_)/i;
+
 export function expandHome(inputPath) {
   if (!inputPath || typeof inputPath !== "string") return inputPath;
   if (inputPath === "~") return os.homedir();
@@ -20,6 +54,103 @@ export function expandHome(inputPath) {
     return path.join(os.homedir(), inputPath.slice(2));
   }
   return inputPath;
+}
+
+/**
+ * String-aware JSONC parser (strips // and /* ... *\/ comments and trailing commas
+ * WITHOUT corrupting URLs or globs inside quoted string literals).
+ */
+export function parseJsonc(raw) {
+  const src = String(raw || "").replace(/^\uFEFF/, "");
+  let out = "";
+  let inString = false;
+  let escape = false;
+  let i = 0;
+  const n = src.length;
+
+  while (i < n) {
+    const ch = src[i];
+    const next = i + 1 < n ? src[i + 1] : "";
+
+    if (inString) {
+      out += ch;
+      if (escape) {
+        escape = false;
+      } else if (ch === "\\") {
+        escape = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    // Line comment
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < n && src[i] !== "\n" && src[i] !== "\r") i += 1;
+      continue;
+    }
+
+    // Block comment
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < n && !(src[i] === "*" && src[i + 1] === "/")) i += 1;
+      i = i < n ? i + 2 : n;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  // Strip trailing commas outside strings
+  let cleaned = "";
+  inString = false;
+  escape = false;
+  for (let j = 0; j < out.length; j += 1) {
+    const ch = out[j];
+    if (inString) {
+      cleaned += ch;
+      if (escape) escape = false;
+      else if (ch === "\\") escape = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      cleaned += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let k = j + 1;
+      while (k < out.length && /\s/.test(out[k])) k += 1;
+      if (out[k] === "}" || out[k] === "]") {
+        continue;
+      }
+    }
+    cleaned += ch;
+  }
+
+  return JSON.parse(cleaned);
+}
+
+export function readHostPluginStates(hostConfigPath = null) {
+  const cfgPath = hostConfigPath ? expandHome(hostConfigPath) : path.join(os.homedir(), ".gemini", "config", "config.json");
+  try {
+    if (!cfgPath || !fs.existsSync(cfgPath)) return {};
+    const parsed = parseJsonc(fs.readFileSync(cfgPath, "utf8"));
+    return parsed.plugins || {};
+  } catch {
+    return {};
+  }
 }
 
 export function interpolateEnv(value, env = process.env, options = {}) {
@@ -36,15 +167,32 @@ export function resolveEnvMap(obj, env = process.env, options = {}) {
   return resolved;
 }
 
-export function buildChildEnv(extraEnv = {}, options = {}) {
+export function buildChildEnv(extraEnv = {}, { inheritFullEnv = false, ...options } = {}) {
   const basePath = process.env.PATH || "";
   const existing = basePath.split(":").filter(Boolean);
-  const merged = [...new Set([...DEFAULT_PATH_SEGMENTS, ...existing])].join(":");
-  return {
-    ...process.env,
-    PATH: merged,
-    ...resolveEnvMap(extraEnv, process.env, options),
-  };
+  const mergedPath = [...new Set([...DEFAULT_PATH_SEGMENTS, ...existing])].join(":");
+
+  const base = {};
+  if (inheritFullEnv) {
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v !== undefined && !DANGEROUS_ENV_RE.test(k)) base[k] = v;
+    }
+  } else {
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v === undefined || DANGEROUS_ENV_RE.test(k)) continue;
+      if (SAFE_BASE_ENV_EXACT.has(k) || SAFE_BASE_ENV_PREFIXES.some((p) => k.startsWith(p))) {
+        base[k] = v;
+      }
+    }
+  }
+
+  const resolvedExtra = resolveEnvMap(extraEnv, process.env, options);
+  for (const [k, v] of Object.entries(resolvedExtra)) {
+    if (DANGEROUS_ENV_RE.test(k)) continue;
+    base[k] = v;
+  }
+  base.PATH = mergedPath;
+  return base;
 }
 
 export function resolveSourceRef(sourceRef) {
@@ -52,7 +200,7 @@ export function resolveSourceRef(sourceRef) {
   const filePath = expandHome(sourceRef.path);
   if (!fs.existsSync(filePath)) return null;
   try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    const parsed = parseJsonc(fs.readFileSync(filePath, "utf8"));
     const map = parsed.mcpServers || parsed;
     const entry = map?.[sourceRef.key];
     if (!entry || typeof entry !== "object") return null;
@@ -70,7 +218,8 @@ export function resolveSourceRef(sourceRef) {
       args: Array.isArray(entry.args) ? entry.args.map((a) => String(a)) : [],
       cwd: entry.cwd ? expandHome(entry.cwd) : sourceRef.kind === "plugin_mcp" ? baseDir : undefined,
       env: entry.env || {},
-      url: url ? interpolateEnv(url) : undefined,
+      // Defer secret/env interpolation on url until BackendPool.ensureConnected()
+      url: url ? String(url) : undefined,
       headers: entry.headers || {},
       authProviderType: entry.authProviderType || null,
     };
@@ -88,10 +237,11 @@ export class RegistryStore {
     this._data = null;
   }
 
-  _computeFingerprint() {
+  _computeFingerprint(extraRefPaths = null) {
     const stat = fs.statSync(this.registryPath);
     const parts = [`reg:${stat.mtimeMs}:${stat.size}`];
-    for (const refPath of [...this._sourceRefPaths].sort()) {
+    const refs = extraRefPaths || this._sourceRefPaths;
+    for (const refPath of [...refs].sort()) {
       try {
         if (fs.existsSync(refPath)) {
           const s = fs.statSync(refPath);
@@ -122,12 +272,14 @@ export class RegistryStore {
 
     const outputGuard = {
       enabled: parsed.outputGuard?.enabled !== false,
+      scrubSecrets: parsed.outputGuard?.scrubSecrets !== false,
       maxChars: parsed.outputGuard?.maxChars ?? 16000,
       maxLines: parsed.outputGuard?.maxLines ?? 300,
       previewHeadChars: parsed.outputGuard?.previewHeadChars ?? 4000,
       previewTailChars: parsed.outputGuard?.previewTailChars ?? 1500,
       spillDir: expandHome(parsed.outputGuard?.spillDir || "~/.mcproute/spill"),
       maxSpillFiles: parsed.outputGuard?.maxSpillFiles ?? 100,
+      maxSpillAgeHours: parsed.outputGuard?.maxSpillAgeHours ?? 24,
     };
 
     const search = {
@@ -147,8 +299,9 @@ export class RegistryStore {
     };
 
     const refPaths = new Set();
-    const servers = {};
+    const servers = Object.create(null);
     for (const [id, rawCfg] of Object.entries(parsed.servers || {})) {
+      if (!rawCfg || typeof rawCfg !== "object") continue;
       if (rawCfg.sourceRef?.path) {
         refPaths.add(expandHome(rawCfg.sourceRef.path));
       }
@@ -160,7 +313,7 @@ export class RegistryStore {
         : refData?.args || [];
       const cwd = rawCfg.cwd ? expandHome(rawCfg.cwd) : refData?.cwd;
       const env = { ...(refData?.env || {}), ...(rawCfg.env || {}) };
-      const url = rawCfg.url ? interpolateEnv(rawCfg.url) : refData?.url;
+      const url = rawCfg.url ? String(rawCfg.url) : refData?.url;
       const headers = { ...(refData?.headers || {}), ...(rawCfg.headers || {}) };
       const transport = rawCfg.transport || merged.transport || (url ? "http" : "stdio");
 
@@ -174,6 +327,7 @@ export class RegistryStore {
         args,
         cwd,
         env,
+        inheritFullEnv: Boolean(rawCfg.inheritFullEnv),
         url,
         headers,
         idleTimeoutSec: rawCfg.idleTimeoutSec ?? defaults.idleTimeoutSec,
@@ -203,6 +357,7 @@ export class RegistryStore {
       label: r.label || path.basename(r.path),
       path: expandHome(r.path),
       kind: r.kind || "skills",
+      hostEnabled: typeof r.hostEnabled === "boolean" ? r.hostEnabled : r.label === "shared-agents",
     }));
 
     return {
@@ -220,6 +375,10 @@ export class RegistryStore {
         mcpConfigPath: expandHome(parsed.autoSync?.mcpConfigPath || "~/.gemini/config/mcp_config.json"),
         pluginsDir: expandHome(parsed.autoSync?.pluginsDir || "~/.gemini/config/plugins"),
         schemaCacheRoot: expandHome(parsed.autoSync?.schemaCacheRoot || "~/.gemini/antigravity/mcp"),
+        hostConfigPath:
+          parsed.autoSync?.hostConfigPath === null
+            ? null
+            : expandHome(parsed.autoSync?.hostConfigPath || "~/.gemini/config/config.json"),
       },
       skillRoots,
       servers,
@@ -227,17 +386,36 @@ export class RegistryStore {
   }
 
   load(force = false) {
-    const fpBefore = this._computeFingerprint();
+    let fpBefore;
+    try {
+      fpBefore = this._computeFingerprint();
+    } catch (err) {
+      if (this._data) return { data: this._data, reloaded: false, loadError: err?.message };
+      throw err;
+    }
     if (!force && this._data && fpBefore === this._fingerprint) {
       return { data: this._data, reloaded: false };
     }
-    const raw = fs.readFileSync(this.registryPath, "utf8");
-    const parsed = JSON.parse(raw);
-    this._raw = parsed;
-    this._data = this._normalize(parsed);
-    // Recompute fingerprint now that _sourceRefPaths is populated
-    this._fingerprint = this._computeFingerprint();
-    return { data: this._data, reloaded: true };
+    try {
+      const raw = fs.readFileSync(this.registryPath, "utf8");
+      const parsed = JSON.parse(raw);
+      // Pre-collect ref paths so fingerprint is captured consistently before normalize reads
+      const nextRefs = new Set();
+      for (const cfg of Object.values(parsed.servers || {})) {
+        if (cfg?.sourceRef?.path) nextRefs.add(expandHome(cfg.sourceRef.path));
+      }
+      const nextFp = this._computeFingerprint(nextRefs);
+      this._raw = parsed;
+      this._data = this._normalize(parsed);
+      this._fingerprint = nextFp;
+      return { data: this._data, reloaded: true };
+    } catch (err) {
+      // Resilient fallback to last-known-good config if user is mid-edit saving invalid JSON
+      if (this._data) {
+        return { data: this._data, reloaded: false, loadError: err?.message };
+      }
+      throw err;
+    }
   }
 
   getData() {
@@ -250,23 +428,25 @@ export class RegistryStore {
   }
 
   getServer(serverId) {
+    if (typeof serverId !== "string" || !serverId) return null;
     const data = this.getData();
-    return data.servers[serverId] || null;
+    if (!Object.prototype.hasOwnProperty.call(data.servers, serverId)) return null;
+    return data.servers[serverId];
   }
 
   saveRaw(nextRaw) {
-    fs.mkdirSync(path.dirname(this.registryPath), { recursive: true });
-    const tmp = `${this.registryPath}.${process.pid}.${Date.now()}.tmp`;
+    fs.mkdirSync(path.dirname(this.registryPath), { recursive: true, mode: 0o700 });
+    const tmp = `${this.registryPath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
     fs.writeFileSync(tmp, `${JSON.stringify(nextRaw, null, 2)}\n`, { mode: 0o600 });
     fs.renameSync(tmp, this.registryPath);
     return this.load(true).data;
   }
 
-  upsertServer(serverId, serverSpec) {
+  upsertServer(serverId, serverSpec, { clearOppositeTransport = false } = {}) {
     const raw = this.getRaw();
     raw.servers = raw.servers || {};
-    const prev = raw.servers[serverId] || {};
-    raw.servers[serverId] = {
+    const prev = Object.prototype.hasOwnProperty.call(raw.servers, serverId) ? raw.servers[serverId] : {};
+    const merged = {
       ...prev,
       ...serverSpec,
       policy: {
@@ -277,6 +457,19 @@ export class RegistryStore {
         ...(serverSpec.policy || {}),
       },
     };
+    if (clearOppositeTransport) {
+      delete merged.sourceRef;
+      if (merged.transport === "http" || merged.transport === "sse") {
+        delete merged.command;
+        delete merged.args;
+        delete merged.cwd;
+        delete merged.env;
+      } else {
+        delete merged.url;
+        delete merged.headers;
+      }
+    }
+    raw.servers[serverId] = merged;
     this.saveRaw(raw);
     return this.getServer(serverId);
   }

@@ -1,34 +1,29 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { expandHome } from "./config.js";
+import { expandHome, parseJsonc, readHostPluginStates } from "./config.js";
 
-function parseJsonc(raw) {
-  const withoutBlock = raw.replace(/\/\*[\s\S]*?\*\//g, "");
-  const withoutLine = withoutBlock.replace(/(^|[^:\\])\/\/.*$/gm, "$1");
-  const withoutTrailingComma = withoutLine.replace(/,\s*([}\]])/g, "$1");
-  return JSON.parse(withoutTrailingComma);
-}
+const RESERVED_SERVER_IDS = new Set(["all", "__proto__", "constructor", "prototype"]);
 
-function readHostPluginStates() {
-  const cfgPath = path.join(os.homedir(), ".gemini", "config", "config.json");
-  try {
-    if (!fs.existsSync(cfgPath)) return {};
-    const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
-    return parsed.plugins || {};
-  } catch {
-    return {};
+function sanitizeServerId(raw) {
+  let clean = String(raw || "")
+    .replace(/[^A-Za-z0-9_-]+/g, "_")
+    .replace(/^[_-]+|[_-]+$/g, "")
+    .slice(0, 64);
+  if (!clean || !/^[A-Za-z0-9]/.test(clean) || RESERVED_SERVER_IDS.has(clean.toLowerCase())) {
+    clean = `srv_${clean || "unnamed"}`.slice(0, 64);
   }
+  return clean;
 }
 
-function fingerprintEntry(cfg) {
+function fingerprintEntry(cfg, fallbackCwd = "") {
   if (!cfg) return "";
   if (cfg.url || cfg.serverUrl) {
     return `http:${String(cfg.url || cfg.serverUrl).trim().toLowerCase()}`;
   }
   const cmd = path.basename(String(cfg.command || ""));
   const args = (cfg.args || []).map((a) => String(a)).join(" ");
-  return `stdio:${cmd}|${args}`;
+  const cwd = cfg.cwd ? path.resolve(expandHome(cfg.cwd)) : fallbackCwd ? path.resolve(fallbackCwd) : "";
+  return `stdio:${cmd}|${args}|${cwd}`;
 }
 
 function detectTransport(entry) {
@@ -37,6 +32,11 @@ function detectTransport(entry) {
     return "sse";
   }
   return url ? "http" : "stdio";
+}
+
+function isValidMcpEntry(entry) {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+  return Boolean(entry.command || entry.url || entry.serverUrl);
 }
 
 export function syncDiscoveredSources({ registryStore, catalog, audit }) {
@@ -59,12 +59,14 @@ export function syncDiscoveredSources({ registryStore, catalog, audit }) {
   const skipped = [];
   let dirty = false;
 
-  const tryIngest = ({ id, entry, sourceRef, description, tags, defaultEnabled }) => {
-    if (raw.servers[id]) {
+  const tryIngest = ({ id: rawId, entry, sourceRef, fallbackCwd, description, tags, defaultEnabled }) => {
+    if (!isValidMcpEntry(entry)) return;
+    const id = sanitizeServerId(rawId);
+    if (Object.prototype.hasOwnProperty.call(raw.servers, id)) {
       skipped.push({ id, reason: "already_registered" });
       return;
     }
-    const fp = fingerprintEntry(entry);
+    const fp = fingerprintEntry(entry, fallbackCwd);
     if (fp && existingFingerprints.has(fp)) {
       skipped.push({ id, reason: "duplicate_backend_target" });
       return;
@@ -102,15 +104,16 @@ export function syncDiscoveredSources({ registryStore, catalog, audit }) {
   const mcpCfgPath = expandHome(autoSync.mcpConfigPath);
   if (fs.existsSync(mcpCfgPath)) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(mcpCfgPath, "utf8"));
+      const parsed = parseJsonc(fs.readFileSync(mcpCfgPath, "utf8"));
       const serversMap = parsed.mcpServers || parsed;
       for (const [key, entry] of Object.entries(serversMap || {})) {
-        if (!entry || typeof entry !== "object") continue;
+        if (!isValidMcpEntry(entry)) continue;
         if (entry.disabled !== true) continue;
         tryIngest({
           id: key,
           entry,
           sourceRef: { kind: "mcp_config", path: mcpCfgPath, key },
+          fallbackCwd: "",
           description: `Auto-synced from disabled global mcp_config.json server "${key}".`,
           tags: [key, "auto-synced"],
           defaultEnabled: true,
@@ -124,7 +127,7 @@ export function syncDiscoveredSources({ registryStore, catalog, audit }) {
   // 2. Scan disabled plugins in ~/.gemini/config/plugins/*/mcp_config.json
   const pluginsDir = expandHome(autoSync.pluginsDir);
   if (fs.existsSync(pluginsDir)) {
-    const hostStates = readHostPluginStates();
+    const hostStates = readHostPluginStates(autoSync.hostConfigPath);
     let pluginDirs = [];
     try {
       pluginDirs = fs.readdirSync(pluginsDir, { withFileTypes: true });
@@ -133,7 +136,7 @@ export function syncDiscoveredSources({ registryStore, catalog, audit }) {
     }
 
     for (const ent of pluginDirs) {
-      if (!ent.isDirectory()) continue;
+      if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
       const pluginDirName = ent.name;
       if (pluginDirName === "mcp-router") continue;
 
@@ -159,15 +162,16 @@ export function syncDiscoveredSources({ registryStore, catalog, audit }) {
       if (hostEnabled) continue;
 
       try {
-        const parsed = JSON.parse(fs.readFileSync(pluginMcpPath, "utf8"));
+        const parsed = parseJsonc(fs.readFileSync(pluginMcpPath, "utf8"));
         const serversMap = parsed.mcpServers || parsed;
         for (const [key, entry] of Object.entries(serversMap || {})) {
-          if (!entry || typeof entry !== "object") continue;
+          if (!isValidMcpEntry(entry)) continue;
           const serverId = key.startsWith(pluginDirName) ? key : `${pluginDirName}_${key}`;
           tryIngest({
             id: serverId,
             entry,
             sourceRef: { kind: "plugin_mcp", plugin: pluginDirName, path: pluginMcpPath, key },
+            fallbackCwd: pluginPath,
             description: `Auto-synced from disabled plugin "${pluginJson.displayName || pluginDirName}" (${key}).`,
             tags: [pluginDirName, key, "plugin", "auto-synced"],
             defaultEnabled: true,
@@ -194,28 +198,47 @@ export function syncDiscoveredSources({ registryStore, catalog, audit }) {
 }
 
 /**
- * Wake every enabled server that currently has 0 cached tools, cache its live schemas,
- * then immediately sleep it so offline search has zero blindspots.
+ * Wake enabled servers that currently have 0 cached tools, cache their live schemas,
+ * then sleep ONLY servers that were previously sleeping (never kills active/in-flight/pinned servers).
  */
-export async function probeMissingServers({ registryStore, pool, catalog, audit, serverIds = null } = {}) {
+export async function probeMissingServers({
+  registryStore,
+  pool,
+  catalog,
+  audit,
+  serverIds = null,
+  effectiveConfigResolver = null,
+  respectCircuit = false,
+} = {}) {
   const data = registryStore.getData();
-  const candidates = Object.values(data.servers).filter((cfg) => {
-    if (!cfg.enabled) return false;
-    if (Array.isArray(serverIds) && serverIds.length > 0 && !serverIds.includes(cfg.id)) return false;
-    return catalog.getToolCount(cfg.id) === 0;
-  });
+  const candidates = Object.values(data.servers)
+    .map((cfg) => (effectiveConfigResolver ? effectiveConfigResolver(cfg) : cfg))
+    .filter((cfg) => {
+      if (!cfg?.enabled) return false;
+      if (Array.isArray(serverIds) && serverIds.length > 0 && !serverIds.includes(cfg.id)) return false;
+      return catalog.getToolCount(cfg.id) === 0;
+    });
 
   const probed = [];
   const failed = [];
   for (const cfg of candidates) {
+    const wasRunning = pool.entries.get(cfg.id)?.state === "running";
     try {
-      await pool.wake(cfg.id);
+      if (respectCircuit) {
+        await pool.ensureConnected(cfg.id, { bypassCircuit: false });
+      } else {
+        await pool.wake(cfg.id);
+      }
       const count = catalog.getToolCount(cfg.id);
       probed.push({ id: cfg.id, cachedTools: count });
     } catch (err) {
       failed.push({ id: cfg.id, error: err?.message || String(err) });
     } finally {
-      await pool.sleep(cfg.id, "probe_missing");
+      const liveEntry = pool.entries.get(cfg.id);
+      const isPinned = Boolean(cfg.pinned || pool._pinnedServers?.has(cfg.id));
+      if (!wasRunning && !isPinned && liveEntry && liveEntry.inFlight === 0) {
+        await pool.sleepEntry(cfg.id, liveEntry, "probe_missing");
+      }
     }
   }
   audit?.log("probe_missing_completed", { probedCount: probed.length, failedCount: failed.length });

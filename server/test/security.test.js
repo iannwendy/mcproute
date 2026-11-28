@@ -36,13 +36,13 @@ test("KeychainResolver validates refs safely, uses argv exec, caches secrets, an
   assert.throws(() => parseKeychainRef("svc;rm -rf /"), /Invalid keychain/);
 
   let calls = 0;
-  const seenArgvs = [];
+  const seenInvocations = [];
   const resolver = new KeychainResolver({
     platform: "darwin",
     ttlMs: 5000,
-    execSecurity: (argv) => {
+    execSecurity: (argv, stdin) => {
       calls += 1;
-      seenArgvs.push(argv);
+      seenInvocations.push({ argv, stdin });
       if (argv[0] === "find-generic-password") return "kc-secret-val\n";
       return "";
     },
@@ -56,25 +56,18 @@ test("KeychainResolver validates refs safely, uses argv exec, caches secrets, an
   );
   assert.equal(s1, "Bearer kc-secret-val https://api.local/v2/fallback");
   assert.equal(calls, 1);
-  assert.deepEqual(seenArgvs[0], ["find-generic-password", "-s", "mcproute-test", "-a", "github", "-w"]);
+  assert.deepEqual(seenInvocations[0].argv, ["find-generic-password", "-s", "mcproute-test", "-a", "github", "-w"]);
 
   // Second call hits cache
   const s2 = interpolateSecretString("${keychain:mcproute-test/github}", env, { keychain: resolver });
   assert.equal(s2, "kc-secret-val");
   assert.equal(calls, 1);
 
-  // setSecret clears cache and passes argv safely
+  // setSecret clears cache and passes hex-encoded secret over stdin (NEVER plaintext on argv!)
   resolver.setSecret("mcproute-test", "github", "new-val");
-  assert.deepEqual(seenArgvs[1], [
-    "add-generic-password",
-    "-U",
-    "-s",
-    "mcproute-test",
-    "-a",
-    "github",
-    "-w",
-    "new-val",
-  ]);
+  assert.deepEqual(seenInvocations[1].argv, ["-i"]);
+  assert.ok(!seenInvocations[1].argv.join(" ").includes("new-val"));
+  assert.ok(seenInvocations[1].stdin.includes(`-X ${Buffer.from("new-val").toString("hex")}`));
 });
 
 test("Guardrails 2.0 honors MCP tool annotations, readOnly SQL guard, argument rules, and ask approval tier", async () => {

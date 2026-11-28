@@ -1,5 +1,27 @@
+import crypto from "node:crypto";
 import { z } from "zod";
 import { summarizeText } from "./catalog.js";
+
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function singlePrimitiveTypeToZod(t, propSchema, depth) {
+  switch (t) {
+    case "string":
+      return z.string();
+    case "integer":
+      return z.number().int();
+    case "number":
+      return z.number();
+    case "boolean":
+      return z.boolean();
+    case "array":
+      return z.array(jsonPropertyToZod(propSchema.items, depth + 1));
+    case "object":
+      return z.record(z.any());
+    default:
+      return z.any();
+  }
+}
 
 function jsonPropertyToZod(propSchema, depth = 0) {
   if (!propSchema || typeof propSchema !== "object" || depth > 3) {
@@ -8,38 +30,27 @@ function jsonPropertyToZod(propSchema, depth = 0) {
   if (propSchema.$ref || propSchema.anyOf || propSchema.oneOf || propSchema.allOf) {
     return z.any();
   }
+
+  const types = Array.isArray(propSchema.type) ? propSchema.type : propSchema.type ? [propSchema.type] : [];
+  const isNullable = propSchema.nullable === true || types.includes("null");
+
+  let zodType;
   if (Array.isArray(propSchema.enum) && propSchema.enum.length > 0 && propSchema.enum.every((v) => typeof v === "string")) {
     const [first, ...rest] = propSchema.enum;
-    let base = z.enum([first, ...rest]);
-    if (propSchema.description) base = base.describe(summarizeText(propSchema.description, 120));
-    return base;
+    zodType = z.enum([first, ...rest]);
+  } else {
+    const nonNullTypes = types.filter((t) => t !== "null");
+    if (nonNullTypes.length === 0) {
+      zodType = z.any();
+    } else if (nonNullTypes.length === 1) {
+      zodType = singlePrimitiveTypeToZod(nonNullTypes[0], propSchema, depth);
+    } else {
+      const variants = nonNullTypes.map((t) => singlePrimitiveTypeToZod(t, propSchema, depth));
+      zodType = z.union(variants);
+    }
   }
 
-  const t = Array.isArray(propSchema.type) ? propSchema.type.find((x) => x !== "null") : propSchema.type;
-  let zodType;
-  switch (t) {
-    case "string":
-      zodType = z.string();
-      break;
-    case "integer":
-      zodType = z.number().int();
-      break;
-    case "number":
-      zodType = z.number();
-      break;
-    case "boolean":
-      zodType = z.boolean();
-      break;
-    case "array":
-      zodType = z.array(jsonPropertyToZod(propSchema.items, depth + 1));
-      break;
-    case "object":
-      zodType = z.record(z.any());
-      break;
-    default:
-      zodType = z.any();
-  }
-  if (Array.isArray(propSchema.type) && propSchema.type.includes("null")) {
+  if (isNullable) {
     zodType = zodType.nullable();
   }
   if (propSchema.description) {
@@ -53,6 +64,7 @@ export function jsonSchemaToZodShape(inputSchema) {
   const props = inputSchema?.properties && typeof inputSchema.properties === "object" ? inputSchema.properties : {};
   const required = new Set(Array.isArray(inputSchema?.required) ? inputSchema.required : []);
   for (const [key, propSchema] of Object.entries(props)) {
+    if (FORBIDDEN_KEYS.has(key)) continue;
     const field = jsonPropertyToZod(propSchema);
     shape[key] = required.has(key) ? field : field.optional();
   }
@@ -63,13 +75,14 @@ export function makePinnedToolName(serverId, toolName) {
   const cleanServer = String(serverId).replace(/[^a-zA-Z0-9_-]/g, "_");
   const cleanTool = String(toolName).replace(/[^a-zA-Z0-9_-]/g, "_");
   const full = `pin__${cleanServer}__${cleanTool}`;
-  return full.length <= 64 ? full : full.slice(0, 64);
+  if (full.length <= 64) return full;
+  const hash = crypto.createHash("sha256").update(`${serverId}/${toolName}`).digest("hex").slice(0, 6);
+  return `${full.slice(0, 57)}_${hash}`;
 }
 
 /**
  * Adaptive Dynamic Tool Pinning: promotes hot backend tools directly onto top-level
- * MCP tools (emits notifications/tools/list_changed) so the agent can call them in
- * 0-hop 1-shot while still routing through Policy + Validation + Firewall + Audit.
+ * MCP tools (McpServer SDK automatically emits notifications/tools/list_changed on register/remove).
  */
 export class DynamicPinManager {
   constructor({ server, catalog, invokeTool, audit, maxPinned = 12 }) {
@@ -87,14 +100,9 @@ export class DynamicPinManager {
     return () => this._listeners.delete(listener);
   }
 
-  _notifyChanged() {
-    if (this.server?.isConnected?.()) {
-      try {
-        this.server.sendToolListChanged();
-      } catch {
-        // Client may not support notifications
-      }
-    }
+  _notifyListeners() {
+    // Note: McpServer.registerTool() and handle.remove() already emit notifications/tools/list_changed.
+    // Only notify internal subscribers (Daemon IPC / Dashboard SSE) to avoid duplicate MCP notifications.
     const list = this.listPinned();
     for (const listener of this._listeners) {
       try {
@@ -124,7 +132,9 @@ export class DynamicPinManager {
 
     const toolMeta = this.catalog.getTool(serverId, toolName);
     if (!toolMeta) {
-      throw new Error(`Cannot pin "${key}": tool not in catalog cache. Wake "${serverId}" first.`);
+      throw new Error(
+        `Cannot pin "${key}": tool not found in catalog. Check exact tool name with router_search_tools({ server: "${serverId}", query: "" }).`
+      );
     }
 
     const exposedName = makePinnedToolName(serverId, toolName);
@@ -148,7 +158,7 @@ export class DynamicPinManager {
 
     this.pinned.set(key, { server: serverId, tool: toolName, exposedName, handle });
     this.audit?.log("tool_pinned", { server: serverId, tool: toolName, exposedName });
-    if (notify) this._notifyChanged();
+    if (notify) this._notifyListeners();
     return { pinned: true, exposedName };
   }
 
@@ -163,8 +173,33 @@ export class DynamicPinManager {
     }
     this.pinned.delete(key);
     this.audit?.log("tool_unpinned", { server: serverId, tool: toolName, exposedName: entry.exposedName });
-    if (notify) this._notifyChanged();
+    if (notify) this._notifyListeners();
     return { unpinned: true, exposedName: entry.exposedName };
+  }
+
+  unpinServer(serverId) {
+    const removed = [];
+    for (const entry of [...this.pinned.values()]) {
+      if (entry.server === serverId) {
+        this.unpin(entry.server, entry.tool, { notify: false });
+        removed.push(entry.exposedName);
+      }
+    }
+    if (removed.length > 0) this._notifyListeners();
+    return removed;
+  }
+
+  reconcileWithCatalog(serverId) {
+    const removed = [];
+    for (const entry of [...this.pinned.values()]) {
+      if (entry.server !== serverId) continue;
+      if (!this.catalog.getTool(entry.server, entry.tool)) {
+        this.unpin(entry.server, entry.tool, { notify: false });
+        removed.push(entry.exposedName);
+      }
+    }
+    if (removed.length > 0) this._notifyListeners();
+    return removed;
   }
 
   syncPinned(desiredList = []) {
@@ -201,7 +236,7 @@ export class DynamicPinManager {
         }
       }
     }
-    if (changed) this._notifyChanged();
+    if (changed) this._notifyListeners();
     return this.listPinned();
   }
 }

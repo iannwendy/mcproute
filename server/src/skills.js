@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import {
   boundedEditDistance,
@@ -8,9 +7,13 @@ import {
   summarizeText,
   tokenize,
 } from "./catalog.js";
+import { expandHome, parseJsonc, readHostPluginStates } from "./config.js";
+
+const MAX_SKILL_BYTES = 1024 * 1024; // 1MB safety cap
 
 export function parseSkillFrontmatter(markdown) {
-  const match = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  const clean = String(markdown || "").replace(/^\uFEFF/, "");
+  const match = clean.match(/^---\r?\n([\s\S]*?)\r?\n---/);
   if (!match) return { name: "", description: "" };
   const lines = match[1].split(/\r?\n/);
 
@@ -40,9 +43,11 @@ export function parseSkillFrontmatter(markdown) {
 }
 
 export function extractMarkdownToc(markdown) {
-  const lines = String(markdown || "").split(/\r?\n/);
+  const clean = String(markdown || "").replace(/^\uFEFF/, "");
+  const lines = clean.split(/\r?\n/);
   const headings = [];
   let inFence = false;
+  let fenceChar = "";
   let inFrontmatter = false;
 
   for (let i = 0; i < lines.length; i += 1) {
@@ -55,12 +60,20 @@ export function extractMarkdownToc(markdown) {
       if (line.trim() === "---") inFrontmatter = false;
       continue;
     }
-    if (/^\s*```/.test(line)) {
-      inFence = !inFence;
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const ch = fenceMatch[1][0];
+      if (!inFence) {
+        inFence = true;
+        fenceChar = ch;
+      } else if (ch === fenceChar) {
+        inFence = false;
+        fenceChar = "";
+      }
       continue;
     }
     if (inFence) continue;
-    const m = line.match(/^(#{1,4})\s+(.+?)\s*#*$/);
+    const m = line.match(/^(#{1,6})\s+(.+?)\s*#*$/);
     if (m) {
       headings.push({
         level: m[1].length,
@@ -83,21 +96,15 @@ export function extractMarkdownToc(markdown) {
   return { headings, totalLines: lines.length, lines };
 }
 
-function parseJsonc(raw) {
-  const withoutBlock = raw.replace(/\/\*[\s\S]*?\*\//g, "");
-  const withoutLine = withoutBlock.replace(/(^|[^:\\])\/\/.*$/gm, "$1");
-  const withoutTrailingComma = withoutLine.replace(/,\s*([}\]])/g, "$1");
-  return JSON.parse(withoutTrailingComma);
-}
-
-function readHostPluginStates() {
-  const cfgPath = path.join(os.homedir(), ".gemini", "config", "config.json");
+function isSafeSkillFile(skillMdPath) {
   try {
-    if (!fs.existsSync(cfgPath)) return {};
-    const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
-    return parsed.plugins || {};
+    const realPath = fs.realpathSync(skillMdPath);
+    if (path.basename(realPath).toLowerCase() !== "skill.md") return null;
+    const stat = fs.statSync(realPath);
+    if (!stat.isFile() || stat.size > MAX_SKILL_BYTES) return null;
+    return realPath;
   } catch {
-    return {};
+    return null;
   }
 }
 
@@ -126,19 +133,21 @@ export class SkillIndexer {
     }
   }
 
-  _computeRootsFingerprint(skillRoots) {
+  _computeRootsFingerprint(data) {
     const parts = [];
-    const cfgPath = path.join(os.homedir(), ".gemini", "config", "config.json");
-    try {
-      if (fs.existsSync(cfgPath)) {
-        const s = fs.statSync(cfgPath);
-        parts.push(`cfg:${s.mtimeMs}:${s.size}`);
+    const cfgPath = data.autoSync?.hostConfigPath;
+    if (cfgPath) {
+      try {
+        if (fs.existsSync(cfgPath)) {
+          const s = fs.statSync(cfgPath);
+          parts.push(`cfg:${s.mtimeMs}:${s.size}`);
+        }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
 
-    for (const root of skillRoots || []) {
+    for (const root of data.skillRoots || []) {
       if (!fs.existsSync(root.path)) {
         parts.push(`${root.path}:missing`);
         continue;
@@ -147,7 +156,12 @@ export class SkillIndexer {
         parts.push(`${root.path}:${fs.statSync(root.path).mtimeMs}`);
         if (root.kind === "plugins") {
           for (const pEnt of fs.readdirSync(root.path, { withFileTypes: true })) {
-            if (!pEnt.isDirectory()) continue;
+            if (!pEnt.isDirectory() && !pEnt.isSymbolicLink()) continue;
+            const pJson = path.join(root.path, pEnt.name, "plugin.json");
+            if (fs.existsSync(pJson)) {
+              const ps = fs.statSync(pJson);
+              parts.push(`pj:${pJson}:${ps.mtimeMs}:${ps.size}`);
+            }
             const sDir = path.join(root.path, pEnt.name, "skills");
             this._fingerprintSkillDir(sDir, parts);
           }
@@ -175,16 +189,12 @@ export class SkillIndexer {
       if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
       const skillMd = path.join(baseDir, ent.name, "SKILL.md");
       if (!fs.existsSync(skillMd)) continue;
+      const realPath = isSafeSkillFile(skillMd);
+      if (!realPath) continue;
       try {
-        const content = fs.readFileSync(skillMd, "utf8");
+        const content = fs.readFileSync(realPath, "utf8");
         const fm = parseSkillFrontmatter(content);
         const { headings, totalLines } = extractMarkdownToc(content);
-        let realPath = skillMd;
-        try {
-          realPath = fs.realpathSync(skillMd);
-        } catch {
-          // keep logical path
-        }
         found.push({
           name: fm.name || ent.name,
           description: fm.description || "",
@@ -205,12 +215,12 @@ export class SkillIndexer {
 
   getSkills(force = false) {
     const data = this.registryStore.getData();
-    const fp = this._computeRootsFingerprint(data.skillRoots);
+    const fp = this._computeRootsFingerprint(data);
     if (!force && this._cache && fp === this._fingerprint) {
       return this._cache;
     }
 
-    const hostPluginStates = readHostPluginStates();
+    const hostPluginStates = readHostPluginStates(data.autoSync?.hostConfigPath);
     const skills = [];
     const seenRealPaths = new Set();
 
@@ -225,7 +235,7 @@ export class SkillIndexer {
           continue;
         }
         for (const pEnt of pluginDirs) {
-          if (!pEnt.isDirectory()) continue;
+          if (!pEnt.isDirectory() && !pEnt.isSymbolicLink()) continue;
           const pluginDirPath = path.join(root.path, pEnt.name);
           const skillsDir = path.join(pluginDirPath, "skills");
           if (!fs.existsSync(skillsDir)) continue;
@@ -263,7 +273,7 @@ export class SkillIndexer {
           source: root.label,
           pluginDir: null,
           pluginName: null,
-          hostEnabled: root.label === "shared-agents",
+          hostEnabled: Boolean(root.hostEnabled),
         });
         for (const item of items) {
           if (seenRealPaths.has(item.realPath)) continue;
@@ -278,19 +288,37 @@ export class SkillIndexer {
     return skills;
   }
 
-  /**
-   * Read an indexed skill's TOC or a specific Markdown section (saves huge tokens over full read_file).
-   */
-  readSkill(nameOrPath, { section = null, tocOnly = false, maxChars = 16000 } = {}) {
-    const skills = this.getSkills(false);
-    const needle = String(nameOrPath || "").trim().toLowerCase();
+  readSkill(nameOrPath, { section = null, tocOnly = false, maxChars = 16000, refresh = false } = {}) {
+    const skills = this.getSkills(refresh);
+    const rawNeedle = String(nameOrPath || "").trim();
+    const expandedNeedle = expandHome(rawNeedle).toLowerCase();
+    const needle = rawNeedle.toLowerCase();
     const skill = skills.find(
-      (s) => s.name.toLowerCase() === needle || s.path.toLowerCase() === needle || s.realPath.toLowerCase() === needle
+      (s) =>
+        s.name.toLowerCase() === needle ||
+        s.path.toLowerCase() === needle ||
+        s.path.toLowerCase() === expandedNeedle ||
+        s.realPath.toLowerCase() === expandedNeedle
     );
     if (!skill) {
-      return { error: `Skill "${nameOrPath}" not found in indexed skill roots.` };
+      return {
+        error: `Skill "${nameOrPath}" not found in indexed skill roots.`,
+        hint: "Call router_search_skills({ query: \"...\" }) to list available indexed skills.",
+      };
     }
-    const content = fs.readFileSync(skill.path, "utf8");
+
+    const safeRealPath = isSafeSkillFile(skill.path);
+    if (!safeRealPath) {
+      return { error: `Skill "${skill.name}" file is unavailable or exceeds safety bounds.` };
+    }
+
+    let content;
+    try {
+      content = fs.readFileSync(safeRealPath, "utf8");
+    } catch (err) {
+      return { error: `Failed to read skill "${skill.name}": ${err?.message || String(err)}` };
+    }
+
     const { headings, totalLines, lines } = extractMarkdownToc(content);
 
     if (tocOnly) {
@@ -303,8 +331,16 @@ export class SkillIndexer {
       };
     }
 
-    if (section) {
-      const targetFolded = foldAccents(section).toLowerCase().trim();
+    if (section !== null && section !== undefined) {
+      const targetFolded = foldAccents(String(section)).toLowerCase().trim();
+      if (!targetFolded) {
+        return {
+          name: skill.name,
+          path: skill.path,
+          error: "section parameter cannot be blank.",
+          availableSections: headings.map((h) => h.title),
+        };
+      }
       const matched =
         headings.find((h) => foldAccents(h.title).toLowerCase() === targetFolded) ||
         headings.find((h) => foldAccents(h.title).toLowerCase().includes(targetFolded));
@@ -348,7 +384,6 @@ export class SkillIndexer {
       skills = skills.filter((s) => s.source === "plugin");
     }
 
-    const qTokens = tokenize(query);
     const formatSkill = (s, score) => ({
       name: s.name,
       source: s.pluginDir ? `plugin:${s.pluginDir}` : s.source,
@@ -359,12 +394,16 @@ export class SkillIndexer {
       ...(includeToc ? { headings: s.headings.slice(0, 12), totalLines: s.totalLines } : {}),
     });
 
-    if (qTokens.length === 0) {
+    const trimmed = String(query || "").trim();
+    if (trimmed === "") {
       return skills.slice(0, limit).map((s) => formatSkill(s));
     }
 
+    const qTokens = tokenize(trimmed);
+    if (qTokens.length === 0) return [];
+
     const data = this.registryStore.getData();
-    const expandedQuery = expandQueryTokens(qTokens, data.search?.synonyms || {});
+    const expandedQuery = expandQueryTokens(qTokens, data.search?.synonyms || {}, trimmed);
 
     const docs = skills.map((s) => {
       const nameTokens = tokenize(s.name);
@@ -389,11 +428,11 @@ export class SkillIndexer {
 
     const N = docs.length;
     if (N === 0) return [];
-    const avgdl = docs.reduce((acc, d) => acc + d.allTokens.length, 0) / N;
+    const avgdl = docs.reduce((acc, d) => acc + d.allTokens.length, 0) / N || 1;
     const df = new Map();
     for (const qItem of expandedQuery) {
       const qt = qItem.token;
-      const maxEdit = !qItem.isSynonym && qt.length >= 4 ? 1 : 0;
+      const maxEdit = !qItem.isSynonym && qt.length >= 5 ? 1 : 0;
       let count = 0;
       for (const d of docs) {
         if (
@@ -412,7 +451,7 @@ export class SkillIndexer {
 
     const k1 = 1.5;
     const b = 0.75;
-    const queryLower = foldAccents(query).toLowerCase().trim();
+    const queryLower = foldAccents(trimmed).toLowerCase();
     const scored = [];
 
     for (const d of docs) {
@@ -420,7 +459,7 @@ export class SkillIndexer {
       const dl = d.allTokens.length || 1;
       for (const qItem of expandedQuery) {
         const qt = qItem.token;
-        const maxEdit = !qItem.isSynonym && qt.length >= 4 ? 1 : 0;
+        const maxEdit = !qItem.isSynonym && qt.length >= 5 ? 1 : 0;
         let tf = 0;
         for (const tok of d.allTokens) {
           if (tok === qt) tf += 1;
