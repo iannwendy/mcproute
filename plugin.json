@@ -1,0 +1,11 @@
+{
+  "name": "mcp-router",
+  "displayName": "Dynamic MCP & Skill Router",
+  "version": "1.1.0",
+  "description": "On-demand MCP Gateway & Skill Indexer with auto-onboarding: keeps heavy MCP servers and niche skills asleep behind 7 lightweight meta-tools with BM25 search, policy guardrails, idle auto-sleep, sourceRef auto-sync, and instant skill discovery.",
+  "suggestedPrompts": [
+    "List all sleeping and active MCP servers managed by mcp-router",
+    "Install and auto-register a new MCP server into mcp-router with probe-and-sleep",
+    "Search disabled plugins and ~/agent-library/skills for a specialized runbook"
+  ]
+}

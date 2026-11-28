@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "router": {
+      "command": "node",
+      "args": [
+        "/ABSOLUTE/PATH/TO/mcp-router/server/src/index.js"
+      ]
+    }
+  }
+}
