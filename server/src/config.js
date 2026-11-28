@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { interpolateSecretString } from "./secrets.js";
 
 const DEFAULT_PATH_SEGMENTS = [
   path.dirname(process.execPath),
@@ -21,28 +22,28 @@ export function expandHome(inputPath) {
   return inputPath;
 }
 
-export function interpolateEnv(value, env = process.env) {
+export function interpolateEnv(value, env = process.env, options = {}) {
   if (typeof value !== "string") return value;
-  return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, key) => env[key] ?? "");
+  return interpolateSecretString(value, env, options);
 }
 
-export function resolveEnvMap(obj, env = process.env) {
+export function resolveEnvMap(obj, env = process.env, options = {}) {
   if (!obj || typeof obj !== "object") return {};
   const resolved = {};
   for (const [k, v] of Object.entries(obj)) {
-    resolved[k] = typeof v === "string" ? interpolateEnv(v, env) : String(v);
+    resolved[k] = typeof v === "string" ? interpolateEnv(v, env, options) : String(v);
   }
   return resolved;
 }
 
-export function buildChildEnv(extraEnv = {}) {
+export function buildChildEnv(extraEnv = {}, options = {}) {
   const basePath = process.env.PATH || "";
   const existing = basePath.split(":").filter(Boolean);
   const merged = [...new Set([...DEFAULT_PATH_SEGMENTS, ...existing])].join(":");
   return {
     ...process.env,
     PATH: merged,
-    ...resolveEnvMap(extraEnv),
+    ...resolveEnvMap(extraEnv, process.env, options),
   };
 }
 
@@ -57,8 +58,14 @@ export function resolveSourceRef(sourceRef) {
     if (!entry || typeof entry !== "object") return null;
     const baseDir = path.dirname(filePath);
     const url = entry.url || entry.serverUrl;
+    const transport =
+      entry.transport === "sse" || (typeof url === "string" && /\/sse(\?|$)/i.test(url))
+        ? "sse"
+        : url
+          ? "http"
+          : "stdio";
     return {
-      transport: url ? "http" : "stdio",
+      transport,
       command: entry.command ? expandHome(entry.command) : undefined,
       args: Array.isArray(entry.args) ? entry.args.map((a) => String(a)) : [],
       cwd: entry.cwd ? expandHome(entry.cwd) : sourceRef.kind === "plugin_mcp" ? baseDir : undefined,
@@ -75,9 +82,28 @@ export function resolveSourceRef(sourceRef) {
 export class RegistryStore {
   constructor(registryPath) {
     this.registryPath = expandHome(registryPath);
-    this._mtimeMs = -1;
+    this._fingerprint = "";
+    this._sourceRefPaths = new Set();
     this._raw = null;
     this._data = null;
+  }
+
+  _computeFingerprint() {
+    const stat = fs.statSync(this.registryPath);
+    const parts = [`reg:${stat.mtimeMs}:${stat.size}`];
+    for (const refPath of [...this._sourceRefPaths].sort()) {
+      try {
+        if (fs.existsSync(refPath)) {
+          const s = fs.statSync(refPath);
+          parts.push(`ref:${refPath}:${s.mtimeMs}:${s.size}`);
+        } else {
+          parts.push(`ref:${refPath}:missing`);
+        }
+      } catch {
+        parts.push(`ref:${refPath}:err`);
+      }
+    }
+    return parts.join("|");
   }
 
   _normalize(parsed) {
@@ -86,11 +112,46 @@ export class RegistryStore {
       connectTimeoutMs: 25000,
       callTimeoutMs: 90000,
       maxCallsPerSession: 300,
+      maxRunningServers: 6,
+      memoizeTtlSec: 0,
+      circuitBreakerThreshold: 3,
+      circuitBreakerCooldownMs: 30000,
+      retryReadOnly: 1,
       ...(parsed.defaults || {}),
     };
 
+    const outputGuard = {
+      enabled: parsed.outputGuard?.enabled !== false,
+      maxChars: parsed.outputGuard?.maxChars ?? 16000,
+      maxLines: parsed.outputGuard?.maxLines ?? 300,
+      previewHeadChars: parsed.outputGuard?.previewHeadChars ?? 4000,
+      previewTailChars: parsed.outputGuard?.previewTailChars ?? 1500,
+      spillDir: expandHome(parsed.outputGuard?.spillDir || "~/.mcproute/spill"),
+      maxSpillFiles: parsed.outputGuard?.maxSpillFiles ?? 100,
+    };
+
+    const search = {
+      synonyms: parsed.search?.synonyms || {},
+      telemetryBoost: parsed.search?.telemetryBoost !== false,
+      semantic: {
+        enabled: parsed.search?.semantic?.enabled !== false,
+        provider: parsed.search?.semantic?.provider || "local-ngram",
+        ollamaUrl: parsed.search?.semantic?.ollamaUrl || "http://127.0.0.1:11434",
+        ollamaModel: parsed.search?.semantic?.ollamaModel || "nomic-embed-text",
+      },
+    };
+
+    const approval = {
+      mode: parsed.approval?.mode || "queue",
+      timeoutMs: parsed.approval?.timeoutMs ?? 60000,
+    };
+
+    const refPaths = new Set();
     const servers = {};
     for (const [id, rawCfg] of Object.entries(parsed.servers || {})) {
+      if (rawCfg.sourceRef?.path) {
+        refPaths.add(expandHome(rawCfg.sourceRef.path));
+      }
       const refData = rawCfg.sourceRef ? resolveSourceRef(rawCfg.sourceRef) : null;
       const merged = refData ? { ...refData, ...rawCfg } : rawCfg;
       const command = rawCfg.command ? expandHome(rawCfg.command) : refData?.command;
@@ -118,17 +179,25 @@ export class RegistryStore {
         idleTimeoutSec: rawCfg.idleTimeoutSec ?? defaults.idleTimeoutSec,
         connectTimeoutMs: rawCfg.connectTimeoutMs ?? defaults.connectTimeoutMs,
         callTimeoutMs: rawCfg.callTimeoutMs ?? defaults.callTimeoutMs,
+        memoizeTtlSec: rawCfg.memoizeTtlSec ?? defaults.memoizeTtlSec,
+        memoizeTools: Array.isArray(rawCfg.memoizeTools) ? rawCfg.memoizeTools : [],
+        pinned: Boolean(rawCfg.pinned),
+        outputGuard: rawCfg.outputGuard || null,
         seedSchemaDir: rawCfg.seedSchemaDir ? expandHome(rawCfg.seedSchemaDir) : undefined,
         description: rawCfg.description || "",
         tags: Array.isArray(rawCfg.tags) ? rawCfg.tags : [],
         policy: {
           readOnly: Boolean(rawCfg.policy?.readOnly),
+          readOnlySqlGuard: rawCfg.policy?.readOnlySqlGuard !== false,
           allowTools: Array.isArray(rawCfg.policy?.allowTools) ? rawCfg.policy.allowTools : [],
           denyTools: Array.isArray(rawCfg.policy?.denyTools) ? rawCfg.policy.denyTools : [],
+          askTools: Array.isArray(rawCfg.policy?.askTools) ? rawCfg.policy.askTools : [],
+          argumentRules: Array.isArray(rawCfg.policy?.argumentRules) ? rawCfg.policy.argumentRules : [],
           maxCallsPerSession: rawCfg.policy?.maxCallsPerSession ?? defaults.maxCallsPerSession,
         },
       };
     }
+    this._sourceRefPaths = refPaths;
 
     const skillRoots = (parsed.skillRoots || []).map((r) => ({
       label: r.label || path.basename(r.path),
@@ -137,8 +206,15 @@ export class RegistryStore {
     }));
 
     return {
-      version: parsed.version || 1,
+      version: parsed.version || 2,
       defaults,
+      outputGuard,
+      search,
+      approval,
+      activeProfile: parsed.activeProfile || null,
+      profiles: parsed.profiles || {},
+      macros: parsed.macros || {},
+      pinnedTools: Array.isArray(parsed.pinnedTools) ? parsed.pinnedTools : [],
       autoSync: {
         enabled: parsed.autoSync?.enabled !== false,
         mcpConfigPath: expandHome(parsed.autoSync?.mcpConfigPath || "~/.gemini/config/mcp_config.json"),
@@ -151,15 +227,16 @@ export class RegistryStore {
   }
 
   load(force = false) {
-    const stat = fs.statSync(this.registryPath);
-    if (!force && this._data && stat.mtimeMs === this._mtimeMs) {
+    const fpBefore = this._computeFingerprint();
+    if (!force && this._data && fpBefore === this._fingerprint) {
       return { data: this._data, reloaded: false };
     }
     const raw = fs.readFileSync(this.registryPath, "utf8");
     const parsed = JSON.parse(raw);
     this._raw = parsed;
     this._data = this._normalize(parsed);
-    this._mtimeMs = stat.mtimeMs;
+    // Recompute fingerprint now that _sourceRefPaths is populated
+    this._fingerprint = this._computeFingerprint();
     return { data: this._data, reloaded: true };
   }
 
