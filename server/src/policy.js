@@ -11,10 +11,10 @@ const EXPLICIT_READ_VERB_RE =
 const STRICT_SQL_KEY_RE = /(^|_)(sql|statement|stmt|ddl|dml|mutation|sql_query|raw_sql|query_string|queries|sql_text)(_|$)/i;
 const GENERIC_QUERY_KEY_RE = /(^|_)(query|command|cmd|script|q|body|code|text|expression|expr)(_|$)/i;
 const SQL_STRUCTURAL_HINT_RE =
-  /(?:^\s*(?:SELECT|WITH|EXPLAIN|SHOW|DESCRIBE|DROP|DELETE|TRUNCATE|ALTER|INSERT|UPDATE|REPLACE|MERGE|CREATE|GRANT|REVOKE|ATTACH|DETACH|VACUUM|REINDEX|COPY|DO|EXPORT\s+DATA|PRAGMA|LOAD\s+DATA|PREPARE|UPSERT|EXEC|EXECUTE|CALL|SET)\b)|(?:\b(?:FROM|INTO|TABLE|DATABASE|SCHEMA|VALUES|WHERE)\b)|;/i;
+  /(?:^\s*(?:SELECT|WITH|EXPLAIN|SHOW|DESCRIBE|DROP|DELETE|TRUNCATE|ALTER|INSERT|UPDATE|REPLACE|MERGE|CREATE|GRANT|REVOKE|ATTACH|DETACH|VACUUM|REINDEX|COPY|DO|EXPORT\s+DATA|PRAGMA|LOAD\s+DATA|PREPARE|UPSERT|EXEC|EXECUTE|CALL|SET|RESET|RENAME|FLUSH)\b)|(?:\b(?:FROM|INTO|TABLE|DATABASE|SCHEMA|VALUES|WHERE)\b)|;/i;
 
 const SQL_MUTATING_RE =
-  /\b(DROP|DELETE|TRUNCATE|ALTER|INSERT|UPDATE|REPLACE\s+INTO|MERGE|CREATE|GRANT|REVOKE|ATTACH|DETACH|VACUUM|REINDEX|COPY|DO|EXPORT\s+DATA|PRAGMA|LOAD\s+DATA|PREPARE|UPSERT|EXEC(?:UTE)?|CALL|SET\s+(?:ROLE|SESSION)|INTO\s+(?:OUTFILE|DUMPFILE|TEMP|TABLE))\b/i;
+  /\b(DROP|DELETE|TRUNCATE|ALTER|INSERT|UPDATE|REPLACE\s+INTO|MERGE|CREATE|GRANT|REVOKE|ATTACH|DETACH|VACUUM|REINDEX|COPY|DO|EXPORT\s+DATA|PRAGMA|LOAD\s+DATA|PREPARE|UPSERT|EXEC(?:UTE)?|CALL|RENAME\s+TABLE|FLUSH|RESET\s+(?:ROLE|ALL)|SET\s+(?:ROLE|SESSION|LOCAL|GLOBAL|PERSIST|TRANSACTION)|INTO\s+(?:OUTFILE|DUMPFILE|TEMP|TABLE))\b/i;
 
 const NESTED_QUANTIFIER_RE = /\([^)]*[+*][^)]*\)[+*?{]/;
 const MAX_ARG_DEPTH = 6;
@@ -73,7 +73,32 @@ export function matchesAny(value, patterns = []) {
   return patterns.some((pat) => globMatch(value, pat));
 }
 
-function lexSqlSingleDialect(src, { backslashEscapes = false } = {}) {
+function stripLeadingSqlComments(raw) {
+  let s = String(raw || "");
+  let prev;
+  do {
+    prev = s;
+    s = s
+      .replace(/^\s+/, "")
+      .replace(/^\/\*[\s\S]*?\*\//, "")
+      .replace(/^--[^\r\n]*(?:\r?\n|$)/, "")
+      .replace(/^#[^\r\n]*(?:\r?\n|$)/, "")
+      .replace(/^\(+/, "");
+  } while (s !== prev);
+  return s;
+}
+
+function lexSqlSingleDialect(
+  src,
+  {
+    backslashEscapes = false,
+    hashComments = false,
+    dollarQuotes = false,
+    tripleQuotes = false,
+    backtickIdentifiers = false,
+    bracketIdentifiers = false,
+  } = {}
+) {
   let out = "";
   let i = 0;
   const n = src.length;
@@ -84,8 +109,11 @@ function lexSqlSingleDialect(src, { backslashEscapes = false } = {}) {
     const ch = src[i];
     const next = i + 1 < n ? src[i + 1] : "";
 
-    // BigQuery triple-quoted string literals '''...''' or """..."""
-    if ((ch === "'" && src.slice(i, i + 3) === "'''") || (ch === '"' && src.slice(i, i + 3) === '"""')) {
+    // BigQuery triple-quoted string literals '''...''' or """...""" (ONLY in BigQuery/MySQL pass)
+    if (
+      tripleQuotes &&
+      ((ch === "'" && src.slice(i, i + 3) === "'''") || (ch === '"' && src.slice(i, i + 3) === '"""'))
+    ) {
       const delim = src.slice(i, i + 3);
       sawNonWsSinceSemi = true;
       i += 3;
@@ -133,31 +161,66 @@ function lexSqlSingleDialect(src, { backslashEscapes = false } = {}) {
       continue;
     }
 
-    // Double-quoted identifier
+    // Double-quoted identifier / string
     if (ch === '"') {
       sawNonWsSinceSemi = true;
-      out += '"';
       i += 1;
+      let closed = false;
       while (i < n) {
         if (src[i] === '"' && src[i + 1] === '"') {
-          out += '""';
           i += 2;
           continue;
         }
         if (backslashEscapes && src[i] === "\\") {
-          out += src.slice(i, i + 2);
           i += 2;
           continue;
         }
-        out += src[i];
+        if (src[i] === '"') {
+          i += 1;
+          closed = true;
+          break;
+        }
         i += 1;
-        if (src[i - 1] === '"') break;
       }
+      if (!closed) return { mutating: true, reason: "unterminated double-quoted SQL token in readOnly mode" };
+      out += ' "id" ';
       continue;
     }
 
-    // Postgres dollar-quoted string ($tag$...$tag$)
-    if (ch === "$") {
+    // Backtick quoted identifier (MySQL / BigQuery / SQLite)
+    if (backtickIdentifiers && ch === "`") {
+      sawNonWsSinceSemi = true;
+      i += 1;
+      let closed = false;
+      while (i < n) {
+        if (src[i] === "`" && src[i + 1] === "`") {
+          i += 2;
+          continue;
+        }
+        if (src[i] === "`") {
+          i += 1;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) return { mutating: true, reason: "unterminated backtick SQL identifier in readOnly mode" };
+      out += " `id` ";
+      continue;
+    }
+
+    // Bracket quoted identifier (SQLite / T-SQL)
+    if (bracketIdentifiers && ch === "[") {
+      sawNonWsSinceSemi = true;
+      const endIdx = src.indexOf("]", i + 1);
+      if (endIdx === -1) return { mutating: true, reason: "unterminated bracket SQL identifier in readOnly mode" };
+      out += " [id] ";
+      i = endIdx + 1;
+      continue;
+    }
+
+    // Postgres dollar-quoted string ($tag$...$tag$) — ONLY in Postgres pass
+    if (dollarQuotes && ch === "$") {
       const tagMatch = src.slice(i).match(/^\$([A-Za-z_][A-Za-z0-9_]*)?\$/);
       if (tagMatch) {
         const tag = tagMatch[0];
@@ -170,15 +233,15 @@ function lexSqlSingleDialect(src, { backslashEscapes = false } = {}) {
       }
     }
 
-    // Line comments: `--` (ANSI/PG/SQLite/BigQuery) and `#` (BigQuery/MySQL)
-    if ((ch === "-" && next === "-") || ch === "#") {
+    // Line comments: `--` (all dialects) and `#` (ONLY in MySQL/BigQuery pass — PG uses # as operator!)
+    if ((ch === "-" && next === "-") || (hashComments && ch === "#")) {
       i += ch === "#" ? 1 : 2;
       while (i < n && src[i] !== "\n" && src[i] !== "\r") i += 1;
       out += " ";
       continue;
     }
 
-    // Block comment /* ... */ — REJECT MySQL executable comments /*! ... */
+    // Block comment /* ... */ — reject MySQL executable comments /*! and PG nested /* inside comments
     if (ch === "/" && next === "*") {
       if (src[i + 2] === "!") {
         return { mutating: true, reason: "MySQL executable conditional comment (/*!...*/) is not allowed in readOnly mode" };
@@ -186,6 +249,9 @@ function lexSqlSingleDialect(src, { backslashEscapes = false } = {}) {
       const endIdx = src.indexOf("*/", i + 2);
       if (endIdx === -1) {
         return { mutating: true, reason: "unterminated SQL block comment in readOnly mode" };
+      }
+      if (src.slice(i + 2, endIdx).includes("/*")) {
+        return { mutating: true, reason: "nested SQL block comments are not allowed in readOnly mode" };
       }
       out += " ";
       i = endIdx + 2;
@@ -216,16 +282,21 @@ function lexSqlSingleDialect(src, { backslashEscapes = false } = {}) {
 }
 
 /**
- * Dual-dialect state-machine SQL lexer (evaluates BOTH ANSI/Postgres/SQLite `''`-only
- * and MySQL/BigQuery `\'`-escape rules + `#` line comments; fails CLOSED if EITHER detects mutation).
+ * 3-Dialect state-machine SQL lexer (evaluates ANSI/PostgreSQL, MySQL/BigQuery, AND SQLite/T-SQL;
+ * fails CLOSED if ANY dialect interprets the query as mutating, stacked, nested-comment, or unterminated).
  */
 export function analyzeSqlForMutation(rawSql) {
   const src = String(rawSql || "");
   if (!src.trim()) return { mutating: false };
-  const ansiVerdict = lexSqlSingleDialect(src, { backslashEscapes: false });
-  if (ansiVerdict.mutating) return ansiVerdict;
-  const mysqlVerdict = lexSqlSingleDialect(src, { backslashEscapes: true });
-  if (mysqlVerdict.mutating) return mysqlVerdict;
+  const dialects = [
+    { backslashEscapes: false, hashComments: false, dollarQuotes: true, tripleQuotes: false, backtickIdentifiers: false, bracketIdentifiers: false },
+    { backslashEscapes: true, hashComments: true, dollarQuotes: false, tripleQuotes: true, backtickIdentifiers: true, bracketIdentifiers: false },
+    { backslashEscapes: false, hashComments: false, dollarQuotes: false, tripleQuotes: false, backtickIdentifiers: true, bracketIdentifiers: true },
+  ];
+  for (const opts of dialects) {
+    const verdict = lexSqlSingleDialect(src, opts);
+    if (verdict.mutating) return verdict;
+  }
   return { mutating: false };
 }
 
@@ -396,7 +467,9 @@ export function evaluateToolPolicy(serverConfig, toolName, sessionCallCount = 0,
         const normPath = normalizeIdentifier(entry.path);
         const isStrictSqlKey = STRICT_SQL_KEY_RE.test(normKey) || STRICT_SQL_KEY_RE.test(normPath);
         const isGenericQueryKey = GENERIC_QUERY_KEY_RE.test(normKey) || GENERIC_QUERY_KEY_RE.test(normPath);
-        const looksLikeSql = SQL_STRUCTURAL_HINT_RE.test(entry.value);
+        const strippedForHint = stripLeadingSqlComments(entry.value);
+        const looksLikeSql =
+          SQL_STRUCTURAL_HINT_RE.test(entry.value) || SQL_STRUCTURAL_HINT_RE.test(strippedForHint);
 
         if (!isStrictSqlKey && !(isGenericQueryKey && looksLikeSql)) continue;
         const sqlVerdict = analyzeSqlForMutation(entry.value);

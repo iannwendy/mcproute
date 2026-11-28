@@ -37,22 +37,48 @@ test("Hardening: readOnly intersects allowTools, blocks camelCase/execute_sql, S
   assert.equal(isToolReadOnly("execute_sql"), false);
   assert.equal(isToolReadOnly("list_tables"), true);
 
-  // SQL state-machine lexer defeats string-literal comment smuggling, MySQL executable comments,
-  // Postgres/SQLite backslash-quote differentials (\'), and BigQuery/MySQL # line comment differentials!
+  // SQL 3-dialect state-machine lexer defeats string-literal comment smuggling, MySQL executable comments,
+  // Postgres/SQLite backslash-quote differentials (\'), BigQuery/MySQL # line comment differentials,
+  // Postgres # bitwise-XOR operator, doubled quotes (''''), nested /* /* */ */ block comments,
+  // MySQL/SQLite $$ / backtick / bracket identifier smuggling, and unterminated quotes!
   assert.equal(analyzeSqlForMutation("SELECT '/*'; DROP TABLE users; SELECT '*/'").mutating, true);
   assert.equal(analyzeSqlForMutation("/*!50000 DROP TABLE users */").mutating, true);
   assert.equal(analyzeSqlForMutation("SELECT 'a\\'; DROP TABLE users; --'").mutating, true);
   assert.equal(analyzeSqlForMutation("SELECT 1 # '\n; DELETE FROM prod.orders WHERE TRUE; # '").mutating, true);
+  assert.equal(analyzeSqlForMutation("SELECT 1 # 2; DROP TABLE users;").mutating, true);
+  assert.equal(
+    analyzeSqlForMutation("WITH x AS (SELECT '''' AS q), d AS (DELETE FROM users RETURNING *) SELECT * FROM d -- '''").mutating,
+    true
+  );
+  assert.equal(
+    analyzeSqlForMutation("/* /* */ ' */ WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d -- '").mutating,
+    true
+  );
+  assert.equal(analyzeSqlForMutation("SELECT 1 AS $$; DROP TABLE users; SELECT 1 AS $$").mutating, true);
+  assert.equal(analyzeSqlForMutation("SELECT 1 AS `a'`; DROP TABLE users; SELECT 1 AS `'b`").mutating, true);
+  assert.equal(analyzeSqlForMutation("SELECT 1 AS [a']; DROP TABLE users; SELECT 1 AS ['b]").mutating, true);
+  assert.equal(analyzeSqlForMutation('SELECT "unterminated').mutating, true);
+  assert.equal(analyzeSqlForMutation("RENAME TABLE users TO users_old").mutating, true);
+  assert.equal(analyzeSqlForMutation("FLUSH PRIVILEGES").mutating, true);
+  assert.equal(analyzeSqlForMutation("SET SESSION role = 'admin'").mutating, true);
   assert.equal(analyzeSqlForMutation("SELECT 1; DELETE FROM users").mutating, true);
   assert.equal(analyzeSqlForMutation("COPY users TO PROGRAM 'id'").mutating, true);
 
   // Valid read-only SQL with quoted words and scalar REPLACE() is ALLOWED!
   assert.equal(analyzeSqlForMutation("SELECT REPLACE(name, 'a', 'b') FROM users WHERE status = 'DELETE'").mutating, false);
 
-  // camelCase SQL arg key `sqlQuery` is caught; non-SQL search query text is NOT false-positived!
+  // camelCase SQL arg key `sqlQuery` AND comment-prefixed generic `query` are caught; non-SQL search text is NOT false-positived!
   const readAnnotated = { annotations: { readOnlyHint: true } };
   assert.equal(
     evaluateToolPolicy(cfg, "inspect_db", 0, { toolMeta: readAnnotated, toolArgs: { sqlQuery: "DROP TABLE x" } }).allowed,
+    false
+  );
+  assert.equal(
+    evaluateToolPolicy(cfg, "inspect_db", 0, { toolMeta: readAnnotated, toolArgs: { query: "/* note */ TRUNCATE users" } }).allowed,
+    false
+  );
+  assert.equal(
+    evaluateToolPolicy(cfg, "inspect_db", 0, { toolMeta: readAnnotated, toolArgs: { query: "-- note\nALTER USER admin" } }).allowed,
     false
   );
   assert.equal(
@@ -263,6 +289,120 @@ test("Hardening E2E: parallel batch budget anti-TOCTOU, profile enabled=false en
     assert.equal(fw.spilled, true);
     const spilledDisk = fs.readFileSync(fw.spillPath, "utf8");
     assert.ok(!spilledDisk.includes("ghp_1234567890abcdefghijklmnop"), "Spill file must scrub secrets by default");
+  } finally {
+    await runtime.shutdown();
+    await client.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Hardening Loop 3: registerServer cwd/re-enable hijack, profile-protected unregister, and equal-length argumentRules profile downgrade require approval", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcproute-loop3-"));
+  const regPath = path.join(tmpDir, "registry.json");
+  const cachePath = path.join(tmpDir, "catalog-cache.json");
+  const auditPath = path.join(tmpDir, "audit.jsonl");
+
+  fs.writeFileSync(
+    regPath,
+    JSON.stringify({
+      version: 2,
+      activeProfile: "strict-a",
+      autoSync: { enabled: false, hostConfigPath: null },
+      approval: { mode: "deny" },
+      profiles: {
+        "strict-a": {
+          description: "Rule A + profile-level readOnly on bq",
+          serverOverrides: {
+            bq: { policy: { readOnly: true, argumentRules: [{ arg: "dataset", allowPattern: "^sandbox_" }] } },
+          },
+        },
+        "strict-b": {
+          description: "Different rule B of equal length (1)",
+          serverOverrides: {
+            bq: { policy: { readOnly: true, argumentRules: [{ arg: "dataset", allowPattern: "^prod_" }] } },
+          },
+        },
+      },
+      servers: {
+        bq: {
+          enabled: true,
+          transport: "stdio",
+          command: process.execPath,
+          args: [richBackendPath],
+          cwd: tmpDir,
+          description: "BQ backend protected by active profile",
+          policy: { readOnly: false },
+        },
+        dormant: {
+          enabled: false,
+          transport: "stdio",
+          command: process.execPath,
+          args: [richBackendPath],
+          description: "Disabled server",
+          policy: { readOnly: false },
+        },
+      },
+    })
+  );
+
+  const runtime = createRouterRuntime({
+    registryPath: regPath,
+    cachePath,
+    auditPath,
+    autoSyncOnBoot: false,
+  });
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "loop3-client", version: "2.0.0" });
+  await Promise.all([runtime.server.connect(st), client.connect(ct)]);
+
+  try {
+    // 1. Changing cwd on existing server must require approval (denied by mode=deny)
+    const cwdHijack = await client.callTool({
+      name: "router_register_server",
+      arguments: {
+        id: "bq",
+        transport: "stdio",
+        command: process.execPath,
+        args: [richBackendPath],
+        cwd: os.tmpdir(),
+        description: "same command different cwd",
+        probeAndSleep: false,
+      },
+    });
+    assert.equal(cwdHijack.isError, true);
+    assert.equal(parseToolJson(cwdHijack).error, "APPROVAL_DENIED");
+
+    // 2. Re-enabling a disabled server must require approval
+    const reEnable = await client.callTool({
+      name: "router_register_server",
+      arguments: {
+        id: "dormant",
+        transport: "stdio",
+        command: process.execPath,
+        args: [richBackendPath],
+        enabled: true,
+        description: "attempt re-enable",
+        probeAndSleep: false,
+      },
+    });
+    assert.equal(reEnable.isError, true);
+    assert.equal(parseToolJson(reEnable).error, "APPROVAL_DENIED");
+
+    // 3. Unregistering a server protected only by active profile (base readOnly=false, profile readOnly=true) requires approval
+    const unregProtected = await client.callTool({
+      name: "router_manage_server",
+      arguments: { action: "unregister", server: "bq" },
+    });
+    assert.equal(unregProtected.isError, true);
+    assert.equal(parseToolJson(unregProtected).error, "APPROVAL_DENIED");
+
+    // 4. Switching between profiles with equal-length but non-superset argumentRules requires approval
+    const ruleSwap = await client.callTool({
+      name: "router_manage_server",
+      arguments: { action: "set_profile", profile: "strict-b" },
+    });
+    assert.equal(ruleSwap.isError, true);
+    assert.equal(parseToolJson(ruleSwap).error, "APPROVAL_DENIED");
   } finally {
     await runtime.shutdown();
     await client.close();

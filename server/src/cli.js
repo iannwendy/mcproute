@@ -176,23 +176,31 @@ async function readSecretHidden(promptText) {
       stdin.pause();
     };
 
-    const onData = (ch) => {
-      if (ch === "\r" || ch === "\n") {
-        cleanup();
-        process.stderr.write("\n");
-        resolve(buf);
-      } else if (ch === "\u0003") {
-        cleanup();
-        process.stderr.write("\n");
-        reject(new Error("Aborted by user"));
-      } else if (ch === "\u0004") {
-        cleanup();
-        process.stderr.write("\n");
-        resolve(buf);
-      } else if (ch === "\u007f" || ch === "\b") {
-        buf = buf.slice(0, -1);
-      } else {
-        buf += ch;
+    const onData = (chunk) => {
+      for (const ch of String(chunk)) {
+        if (ch === "\r" || ch === "\n") {
+          cleanup();
+          process.stderr.write("\n");
+          resolve(buf);
+          return;
+        }
+        if (ch === "\u0003") {
+          cleanup();
+          process.stderr.write("\n");
+          reject(new Error("Aborted by user"));
+          return;
+        }
+        if (ch === "\u0004") {
+          cleanup();
+          process.stderr.write("\n");
+          resolve(buf);
+          return;
+        }
+        if (ch === "\u007f" || ch === "\b") {
+          buf = buf.slice(0, -1);
+        } else {
+          buf += ch;
+        }
       }
     };
     stdin.on("data", onData);
@@ -366,9 +374,10 @@ async function main() {
         printOut({ stopped: false, reason: "not_running" }, asJson, () => "mcprouted is not running.");
         return;
       }
-      // Wait up to 3s for daemon socket to cleanly disappear (safe for `daemon stop && daemon start`)
+      // Wait up to 3s for BOTH daemon socket AND lockfile to cleanly disappear (safe for `daemon stop && daemon start`)
+      const lockPath = `${daemonPaths.socketPath}.lock`;
       const deadline = Date.now() + 3000;
-      while (Date.now() < deadline && (await probeUnixSocket(daemonPaths.socketPath, 150))) {
+      while (Date.now() < deadline && ((await probeUnixSocket(daemonPaths.socketPath, 150)) || fs.existsSync(lockPath))) {
         await new Promise((r) => setTimeout(r, 80));
       }
       printOut({ stopped: true, ...res }, asJson, () => "mcprouted stopped cleanly.");
@@ -805,7 +814,16 @@ async function main() {
   process.exitCode = 1;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function isDirectEntry() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
+if (isDirectEntry()) {
   main().catch((err) => {
     console.error(`mcproute error: ${scrubSecretValues(err?.message || String(err))}`);
     process.exit(1);

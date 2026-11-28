@@ -116,7 +116,8 @@ export class DaemonIpcClient {
       this._reconnectTimer = null;
       if (this._closed) return;
       try {
-        await this.connect();
+        // Passive reconnect ONLY: do NOT revive a daemon intentionally stopped via `mcproute daemon stop`!
+        await this.connect({ allowRevive: false });
       } catch {
         this._scheduleReconnect();
       }
@@ -124,7 +125,7 @@ export class DaemonIpcClient {
     this._reconnectTimer.unref?.();
   }
 
-  async connect({ timeoutMs = 5000 } = {}) {
+  async connect({ timeoutMs = 5000, allowRevive = true } = {}) {
     if (this._closed) throw new Error("DaemonIpcClient is closed.");
     if (this._socket && !this._socket.destroyed) return;
     if (this._connectPromise) return this._connectPromise;
@@ -168,7 +169,7 @@ export class DaemonIpcClient {
       try {
         await doDial();
       } catch (err) {
-        if (this.ensureAlive && (err?.code === "ENOENT" || err?.code === "ECONNREFUSED")) {
+        if (allowRevive && this.ensureAlive && (err?.code === "ENOENT" || err?.code === "ECONNREFUSED")) {
           await this.ensureAlive();
           await doDial();
         } else {

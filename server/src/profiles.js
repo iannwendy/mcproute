@@ -179,8 +179,14 @@ export class ProfileManager {
       for (const pat of before.policy.askTools || []) {
         if (!(after.policy.askTools || []).includes(pat)) return true;
       }
-      if ((before.policy.argumentRules || []).length > (after.policy.argumentRules || []).length) return true;
-      if ((before.policy.profileAllowToolsSets || []).length > (after.policy.profileAllowToolsSets || []).length) return true;
+      for (const rule of before.policy.argumentRules || []) {
+        const sig = JSON.stringify(rule);
+        if (!(after.policy.argumentRules || []).some((nr) => JSON.stringify(nr) === sig)) return true;
+      }
+      for (const set of before.policy.profileAllowToolsSets || []) {
+        const sig = JSON.stringify([...set].sort());
+        if (!(after.policy.profileAllowToolsSets || []).some((ns) => JSON.stringify([...ns].sort()) === sig)) return true;
+      }
     }
 
     // Also treat removing any serverOverrides rule as potential downgrade even if no servers match yet

@@ -123,11 +123,28 @@ test("BackendPool enforces LRU maxRunningServers eviction, read-only TTL memoiza
     const auditText = fs.readFileSync(auditPath, "utf8");
     assert.ok(!auditText.includes("ghp_1234567890abcdefghijklmnop"), "Stderr secret must be scrubbed in audit");
 
-    // 5. Circuit breaker opens after 2 consecutive failures on broken server
+    // 5. Circuit breaker opens after 2 consecutive failures on broken server, then recovers cleanly from half-open!
     await assert.rejects(() => pool.ensureConnected("broken"));
     await assert.rejects(() => pool.ensureConnected("broken"));
     assert.equal(pool.getServerStatus("broken").state, "circuit_open");
     await assert.rejects(() => pool.ensureConnected("broken"), /Circuit breaker OPEN/);
+
+    // Simulate cooldown expiry + backend becoming healthy -> half-open probe must close circuit cleanly without deadlock!
+    const brokenCircuit = pool.circuits.get("broken");
+    brokenCircuit.openUntil = Date.now() - 10;
+    store.upsertServer("broken", {
+      enabled: true,
+      transport: "stdio",
+      command: process.execPath,
+      args: [richBackendPath],
+      description: "Repaired backend",
+    });
+    await pool.ensureConnected("broken");
+    assert.equal(pool.getServerStatus("broken").state, "running");
+    assert.equal(pool.circuits.has("broken"), false);
+    assert.equal(pool.getCircuitState("broken").state, "closed");
+    const healedRes = JSON.parse((await pool.callTool("broken", "read_counter", { label: "healed" })).content[0].text);
+    assert.equal(healedRes.label, "healed");
   } finally {
     await pool.closeAll();
     fs.rmSync(tmpDir, { recursive: true, force: true });

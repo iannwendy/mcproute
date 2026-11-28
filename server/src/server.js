@@ -86,11 +86,14 @@ function hasProtectivePolicy(policy = {}) {
 function isServerTargetChanged(prev, next) {
   return (
     prev.transport !== next.transport ||
-    prev.command !== next.command ||
+    (prev.command || "") !== (next.command || "") ||
+    (prev.cwd || "") !== (next.cwd || "") ||
     stableJson(prev.args || []) !== stableJson(next.args || []) ||
-    prev.url !== next.url ||
+    (prev.url || "") !== (next.url || "") ||
     stableJson(prev.headers || {}) !== stableJson(next.headers || {}) ||
-    stableJson(prev.env || {}) !== stableJson(next.env || {})
+    stableJson(prev.env || {}) !== stableJson(next.env || {}) ||
+    (!prev.enabled && next.enabled === true) ||
+    Boolean(prev.sourceRef)
   );
 }
 
@@ -757,7 +760,8 @@ export function createRouterRuntime({
             };
           }
           const existing = registryStore.getServer(serverId);
-          if (existing && hasProtectivePolicy(existing.policy)) {
+          const effectiveExisting = profiles.resolveEffectiveServerConfig(existing);
+          if (existing && (hasProtectivePolicy(effectiveExisting?.policy) || Boolean(existing.sourceRef))) {
             const decision = await requireApproval({
               server: serverId,
               tool: "unregister",
@@ -1018,7 +1022,7 @@ export function createRouterRuntime({
         if (existing) {
           const nextPolicy = { ...(existing.policy || {}), ...(policy || {}) };
           const weakened = isPolicyWeakened(existing.policy, nextPolicy);
-          const targetChanged = isServerTargetChanged(existing, { transport, command, args, url, headers, env });
+          const targetChanged = isServerTargetChanged(existing, { transport, command, args, cwd, url, headers, env, enabled });
           if (weakened || targetChanged) {
             const reason = weakened
               ? `Modifying existing server "${id}" would weaken its existing security policy.`

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -42,16 +43,65 @@ test("Shared Daemon Hub (mcprouted): 0600 Unix socket, shared warm PID, live pin
     })
   );
 
-  // Plant a stale regular file at socketPath to verify stale socket recovery!
-  fs.writeFileSync(socketPath, "stale");
+  // 0a. Refuse non-socket regular file at socketPath AND NEVER unlink it on error!
+  fs.writeFileSync(socketPath, "precious-regular-file");
+  await assert.rejects(
+    () => startDaemon({ socketPath, registryPath, cachePath, auditPath, autoSyncOnBoot: false }),
+    /Refusing to overwrite non-socket file/
+  );
+  assert.equal(fs.readFileSync(socketPath, "utf8"), "precious-regular-file");
+  fs.unlinkSync(socketPath);
 
+  // 0b. Refuse symlink at socketPath AND NEVER unlink it on error!
+  const targetFile = path.join(tmpDir, "victim.txt");
+  fs.writeFileSync(targetFile, "keep-me");
+  fs.symlinkSync(targetFile, socketPath);
+  await assert.rejects(
+    () => startDaemon({ socketPath, registryPath, cachePath, auditPath, autoSyncOnBoot: false }),
+    /Refusing to unlink symlink/
+  );
+  assert.equal(fs.lstatSync(socketPath).isSymbolicLink(), true);
+  assert.equal(fs.readFileSync(targetFile, "utf8"), "keep-me");
+  fs.unlinkSync(socketPath);
+
+  // 0c. Genuine dead Unix socket (left behind by a SIGKILL'd process) IS recovered cleanly!
+  await new Promise((resolve, reject) => {
+    const child = spawn(
+      process.execPath,
+      [
+        "-e",
+        `const net = require("node:net"); const s = net.createServer(); s.listen(${JSON.stringify(socketPath)}, () => process.stdout.write("READY"));`,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] }
+    );
+    child.stdout.once("data", () => {
+      child.kill("SIGKILL");
+    });
+    child.once("exit", () => resolve());
+    child.once("error", reject);
+  });
+  assert.equal(fs.lstatSync(socketPath).isSocket(), true);
+
+  let dashboardStarts = 0;
   const daemon = await startDaemon({
     socketPath,
     registryPath,
     cachePath,
     auditPath,
     autoSyncOnBoot: false,
+    onStartDashboard: async () => {
+      dashboardStarts += 1;
+      await new Promise((r) => setTimeout(r, 25));
+      return {
+        port: 49999,
+        baseUrl: "http://127.0.0.1:49999",
+        url: "http://127.0.0.1:49999",
+        mintLoginCode: () => ({ loginUrl: "http://127.0.0.1:49999/auth?code=fake-one-time-code", expiresInSec: 60 }),
+        close: async () => {},
+      };
+    },
   });
+  assert.equal(dashboardStarts, 1, "onStartDashboard must complete before daemon accepts RPCs");
 
   // Duplicate startDaemon while lock is held must fail cleanly without clobbering mcprouted.token
   const originalToken = fs.readFileSync(daemon.tokenPath, "utf8");
@@ -106,8 +156,13 @@ test("Shared Daemon Hub (mcprouted): 0600 Unix socket, shared warm PID, live pin
     await assert.rejects(() => untrustedIpc.call("list_approvals", {}), /UNAUTHORIZED/);
     await assert.rejects(() => untrustedIpc.call("start_dashboard", { port: 0 }), /UNAUTHORIZED/);
 
-    // Admin attaches dashboard dynamically via IPC
-    const dashInfo = await untrustedIpc.call("start_dashboard", { port: 0 }, { useAdminToken: true });
+    // Admin start_dashboard returns already-started dashboard idempotently (no double-start EADDRINUSE race!)
+    const [dashInfo, dashInfo2] = await Promise.all([
+      untrustedIpc.call("start_dashboard", { port: 0 }, { useAdminToken: true }),
+      untrustedIpc.call("start_dashboard", { port: 0 }, { useAdminToken: true }),
+    ]);
+    assert.equal(dashboardStarts, 1);
+    assert.equal(dashInfo.baseUrl, dashInfo2.baseUrl);
     assert.ok(dashInfo.loginUrl.includes("?code="));
     assert.ok(!dashInfo.loginUrl.includes(daemon.adminToken), "Dashboard login URL must never contain daemon adminToken");
 
@@ -185,6 +240,19 @@ test("DaemonIpcClient recovers cleanly from daemon restart and re-syncs pinned t
 
     // Restart daemon cleanly while bridge stays alive
     await daemon.stop();
+    // Passive reconnect timer must NOT auto-revive a stopped daemon!
+    let reviveAttempts = 0;
+    const passiveBridge = new DaemonIpcClient({
+      socketPath,
+      autoSpawn: true,
+      spawnFn: async () => {
+        reviveAttempts += 1;
+      },
+    });
+    await assert.rejects(() => passiveBridge.connect({ allowRevive: false }));
+    assert.equal(reviveAttempts, 0, "Background reconnect must never respawn an intentionally stopped daemon");
+    passiveBridge.close();
+
     daemon = await startDaemon({ socketPath, registryPath, cachePath, auditPath, autoSyncOnBoot: false });
 
     const r2 = await client.callTool({

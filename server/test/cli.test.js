@@ -166,6 +166,14 @@ test("CLI subprocess supports --help, add, status, search --skills, profile use 
     // audit --stats --json
     const auditOut = JSON.parse(execFileSync(process.execPath, [cliPath, "audit", "--stats", "--json"], { env, encoding: "utf8" }));
     assert.equal(typeof auditOut.totalCalls, "number");
+
+    // Symlinked entrypoint (e.g. ~/.local/bin/mcproute -> server/src/cli.js) executes main() properly!
+    const binLink = path.join(tmpDir, "mcproute");
+    fs.symlinkSync(cliPath, binLink);
+    const linkHelp = execFileSync(process.execPath, [binLink, "--help"], { env, encoding: "utf8" });
+    assert.ok(linkHelp.includes("Usage: mcproute"));
+    const linkStatus = execFileSync(process.execPath, [binLink, "status"], { env, encoding: "utf8" });
+    assert.ok(linkStatus.includes("cli-mock"));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

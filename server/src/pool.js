@@ -502,6 +502,7 @@ export class BackendPool {
 
     // Check circuit breaker AT THE VERY TOP (before returning existing HTTP/SSE entries!)
     let acquiredHalfOpen = false;
+    const existing = this.entries.get(serverId);
     if (!bypassCircuit) {
       const circuit = this.getCircuitState(serverId);
       if (circuit.state === "open") {
@@ -509,7 +510,7 @@ export class BackendPool {
           `Circuit breaker OPEN for "${serverId}" (${circuit.failures} failures; retry in ${Math.ceil(circuit.retryAfterMs / 1000)}s; last error: ${circuit.lastError}). Use router_manage_server(action="wake") to force reset.`
         );
       }
-      if (circuit.state === "half-open") {
+      if (circuit.state === "half-open" && !(existing?.state === "running" && existing.client)) {
         const c = this._getCircuit(serverId);
         if (c.halfOpenInFlight) {
           throw new Error(`Circuit breaker HALF-OPEN probe already in flight for "${serverId}". Retry shortly.`);
@@ -519,7 +520,6 @@ export class BackendPool {
       }
     }
 
-    const existing = this.entries.get(serverId);
     if (existing?.state === "running" && existing.client) {
       return existing;
     }
@@ -570,11 +570,21 @@ export class BackendPool {
             listChanged: {
               tools: {
                 autoRefresh: false,
-                onChanged: (_err, tools) => {
-                  if (Array.isArray(tools)) {
-                    this.catalog.updateServerTools(serverId, tools, "live");
-                    this.onToolsUpdated?.(serverId, tools);
-                  }
+                debounceMs: 250,
+                onChanged: () => {
+                  if (this.entries.get(serverId) !== entry || entry.state !== "running") return;
+                  listAllPaginated(
+                    (cursor) => client.listTools(cursor ? { cursor } : undefined, { timeout: serverConfig.connectTimeoutMs }),
+                    "tools"
+                  )
+                    .then((listed) => {
+                      if (this.entries.get(serverId) !== entry || entry.state !== "running") return;
+                      if (Array.isArray(listed?.tools)) {
+                        this.catalog.updateServerTools(serverId, listed.tools, "live");
+                        this.onToolsUpdated?.(serverId, listed.tools);
+                      }
+                    })
+                    .catch(() => {});
                 },
               },
             },
@@ -689,11 +699,8 @@ export class BackendPool {
         entry.startedAt = Date.now();
         entry.lastUsedAt = Date.now();
         entry.connectPromise = null;
-        if (resetCircuitOnConnect) {
+        if (resetCircuitOnConnect || acquiredHalfOpen) {
           this._recordSuccess(serverId);
-        } else if (acquiredHalfOpen) {
-          const c = this.circuits.get(serverId);
-          if (c) c.halfOpenInFlight = false;
         }
 
         this._scheduleIdleSleep(serverId, entry, serverConfig);

@@ -169,17 +169,44 @@ export async function startDaemon({
   let netServer = null;
   let unsubPins = null;
   let dashboardInfo = null;
+  let dashboardStartPromise = null;
   let closed = false;
+  let ownsSocket = false;
+  let ownsToken = false;
+  let ownsMeta = false;
   const sockets = new Set();
   const adminToken = crypto.randomBytes(24).toString("hex");
 
-  const cleanupLockAndFiles = () => {
-    for (const p of [sockPath, infoPath, adminTokenPath, lockPath]) {
+  const cleanupOwnedFiles = () => {
+    if (ownsSocket) {
       try {
-        if (fs.existsSync(p) || fs.lstatSync(p)) fs.unlinkSync(p);
+        const st = fs.lstatSync(sockPath);
+        if (!st.isSymbolicLink()) fs.unlinkSync(sockPath);
       } catch {
         // ignore
       }
+      ownsSocket = false;
+    }
+    if (ownsMeta) {
+      try {
+        fs.unlinkSync(infoPath);
+      } catch {
+        // ignore
+      }
+      ownsMeta = false;
+    }
+    if (ownsToken) {
+      try {
+        fs.unlinkSync(adminTokenPath);
+      } catch {
+        // ignore
+      }
+      ownsToken = false;
+    }
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
+      // ignore
     }
   };
 
@@ -211,12 +238,12 @@ export async function startDaemon({
       await runtime.shutdown().catch(() => {});
       runtime = null;
     }
-    cleanupLockAndFiles();
+    cleanupOwnedFiles();
     onStopped?.();
   }
 
   try {
-    // Check stale socket using lstat (handles dangling symlinks too!)
+    // Check stale socket using lstat (NEVER unlink symlinks or live sockets or non-socket files!)
     let sockStat = null;
     try {
       sockStat = fs.lstatSync(sockPath);
@@ -224,11 +251,14 @@ export async function startDaemon({
       sockStat = null;
     }
     if (sockStat) {
-      if (sockStat.isSocket() && (await probeUnixSocket(sockPath))) {
-        throw new Error(`mcprouted is already running on ${sockPath}`);
-      }
       if (sockStat.isSymbolicLink()) {
         throw new Error(`Refusing to unlink symlink at socket path "${sockPath}".`);
+      }
+      if (!sockStat.isSocket()) {
+        throw new Error(`Refusing to overwrite non-socket file at "${sockPath}".`);
+      }
+      if (await probeUnixSocket(sockPath)) {
+        throw new Error(`mcprouted is already running on ${sockPath}`);
       }
       fs.unlinkSync(sockPath);
     }
@@ -283,19 +313,26 @@ export async function startDaemon({
         dashboardBaseUrl: dashboardInfo?.baseUrl || null,
       };
       atomicWritePrivate(infoPath, `${JSON.stringify(meta, null, 2)}\n`);
+      ownsMeta = true;
     };
 
     async function ensureDashboardStarted(port = 4319) {
       if (dashboardInfo) return dashboardInfo;
-      const { startDashboard } = await import("./dashboard.js");
-      // Decoupled dashboard token (NEVER reuses adminToken!)
-      dashboardInfo = await startDashboard({
-        runtime,
-        port,
-        migrationAuditFn: () => auditDirectMcps({ schemaCacheRoot: runtime.registryStore.getData().autoSync?.schemaCacheRoot }),
+      if (dashboardStartPromise) return dashboardStartPromise;
+      dashboardStartPromise = (async () => {
+        const { startDashboard } = await import("./dashboard.js");
+        dashboardInfo = await startDashboard({
+          runtime,
+          port,
+          migrationAuditFn: () =>
+            auditDirectMcps({ schemaCacheRoot: runtime.registryStore.getData().autoSync?.schemaCacheRoot }),
+        });
+        writeMeta();
+        return dashboardInfo;
+      })().finally(() => {
+        dashboardStartPromise = null;
       });
-      writeMeta();
-      return dashboardInfo;
+      return dashboardStartPromise;
     }
 
     async function handleRpc(req) {
@@ -439,10 +476,29 @@ export async function startDaemon({
       socket.on("error", () => sockets.delete(socket));
     });
 
+    // Lock is already exclusively held: write adminToken, start optional dashboard, and write meta
+    // BEFORE accepting IPC connections so clients never hit UNAUTHORIZED or EADDRINUSE races!
+    atomicWritePrivate(adminTokenPath, `${adminToken}\n`);
+    ownsToken = true;
+
+    if (typeof onStartDashboard === "function") {
+      dashboardStartPromise = Promise.resolve(onStartDashboard(runtime)).then((info) => {
+        dashboardInfo = info;
+        return info;
+      });
+      try {
+        await dashboardStartPromise;
+      } finally {
+        dashboardStartPromise = null;
+      }
+    }
+    writeMeta();
+
     await new Promise((resolve, reject) => {
       netServer.once("error", reject);
       netServer.listen(sockPath, () => {
         netServer.off("error", reject);
+        ownsSocket = true;
         resolve();
       });
     });
@@ -452,14 +508,6 @@ export async function startDaemon({
     } catch {
       // ignore
     }
-
-    // Write adminToken atomically ONLY AFTER socket bind succeeds (prevents dual-spawn token clobber!)
-    atomicWritePrivate(adminTokenPath, `${adminToken}\n`);
-
-    if (typeof onStartDashboard === "function") {
-      dashboardInfo = await onStartDashboard(runtime);
-    }
-    writeMeta();
 
     return {
       socketPath: sockPath,
