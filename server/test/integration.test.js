@@ -60,9 +60,9 @@ test("E2E (in-memory + mock stdio backend): lazy spawn, single-flight concurrenc
   await Promise.all([runtime.server.connect(serverTransport), client.connect(clientTransport)]);
 
   try {
-    // 1. Only 7 meta-tools exposed
+    // 1. Only 8 core meta-tools exposed
     const listed = await client.listTools();
-    assert.equal(listed.tools.length, 7);
+    assert.equal(listed.tools.length, 8);
 
     // 2. Cold start: servers are sleeping
     const initial = parseToolJson(await client.callTool({ name: "router_list_servers", arguments: {} }));
@@ -411,6 +411,7 @@ test("Stdio E2E (real StdioServerTransport -> src/index.js -> spawned stdio back
     assert.deepEqual(
       listed.tools.map((t) => t.name).sort(),
       [
+        "router_batch_call",
         "router_call_tool",
         "router_describe_tool",
         "router_list_servers",

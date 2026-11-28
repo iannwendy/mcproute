@@ -31,6 +31,14 @@ function fingerprintEntry(cfg) {
   return `stdio:${cmd}|${args}`;
 }
 
+function detectTransport(entry) {
+  const url = entry.url || entry.serverUrl;
+  if (entry.transport === "sse" || (typeof url === "string" && /\/sse(\?|$)/i.test(url))) {
+    return "sse";
+  }
+  return url ? "http" : "stdio";
+}
+
 export function syncDiscoveredSources({ registryStore, catalog, audit }) {
   const data = registryStore.getData();
   const autoSync = data.autoSync;
@@ -41,7 +49,6 @@ export function syncDiscoveredSources({ registryStore, catalog, audit }) {
   const raw = registryStore.getRaw();
   raw.servers = raw.servers || {};
 
-  // Build fingerprints of already-registered servers to prevent duplicates
   const existingFingerprints = new Set();
   for (const cfg of Object.values(data.servers)) {
     const fp = fingerprintEntry(cfg);
@@ -71,7 +78,7 @@ export function syncDiscoveredSources({ registryStore, catalog, audit }) {
       enabled: requiresHostOAuth ? false : defaultEnabled,
       autoDiscovered: true,
       sourceRef,
-      transport: entry.url || entry.serverUrl ? "http" : "stdio",
+      transport: detectTransport(entry),
       idleTimeoutSec: data.defaults.idleTimeoutSec,
       ...(seedSchemaDir ? { seedSchemaDir } : {}),
       description: requiresHostOAuth
@@ -99,8 +106,6 @@ export function syncDiscoveredSources({ registryStore, catalog, audit }) {
       const serversMap = parsed.mcpServers || parsed;
       for (const [key, entry] of Object.entries(serversMap || {})) {
         if (!entry || typeof entry !== "object") continue;
-        // Only auto-ingest servers that are disabled in global mcp_config.json
-        // (active global servers are already mounted directly by Antigravity)
         if (entry.disabled !== true) continue;
         tryIngest({
           id: key,
@@ -130,7 +135,7 @@ export function syncDiscoveredSources({ registryStore, catalog, audit }) {
     for (const ent of pluginDirs) {
       if (!ent.isDirectory()) continue;
       const pluginDirName = ent.name;
-      if (pluginDirName === "mcp-router") continue; // never recurse into self
+      if (pluginDirName === "mcp-router") continue;
 
       const pluginPath = path.join(pluginsDir, pluginDirName);
       const pluginMcpPath = path.join(pluginPath, "mcp_config.json");
@@ -151,7 +156,6 @@ export function syncDiscoveredSources({ registryStore, catalog, audit }) {
       if (hostEntry && typeof hostEntry.enabled === "boolean") {
         hostEnabled = hostEntry.enabled;
       }
-      // Only ingest MCPs from DISABLED plugins (enabled plugins already mount their MCPs directly)
       if (hostEnabled) continue;
 
       try {
@@ -187,4 +191,33 @@ export function syncDiscoveredSources({ registryStore, catalog, audit }) {
     skipped,
     totalServers: Object.keys(latestData.servers).length,
   };
+}
+
+/**
+ * Wake every enabled server that currently has 0 cached tools, cache its live schemas,
+ * then immediately sleep it so offline search has zero blindspots.
+ */
+export async function probeMissingServers({ registryStore, pool, catalog, audit, serverIds = null } = {}) {
+  const data = registryStore.getData();
+  const candidates = Object.values(data.servers).filter((cfg) => {
+    if (!cfg.enabled) return false;
+    if (Array.isArray(serverIds) && serverIds.length > 0 && !serverIds.includes(cfg.id)) return false;
+    return catalog.getToolCount(cfg.id) === 0;
+  });
+
+  const probed = [];
+  const failed = [];
+  for (const cfg of candidates) {
+    try {
+      await pool.wake(cfg.id);
+      const count = catalog.getToolCount(cfg.id);
+      probed.push({ id: cfg.id, cachedTools: count });
+    } catch (err) {
+      failed.push({ id: cfg.id, error: err?.message || String(err) });
+    } finally {
+      await pool.sleep(cfg.id, "probe_missing");
+    }
+  }
+  audit?.log("probe_missing_completed", { probedCount: probed.length, failedCount: failed.length });
+  return { probed, failed, totalAttempted: candidates.length };
 }
