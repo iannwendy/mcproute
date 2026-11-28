@@ -1,0 +1,17 @@
+# Dependencies
+node_modules/
+
+# Machine-local runtime config, caches, and audit logs
+mcp_config.json
+server/registry.json
+server/catalog-cache.json
+server/audit.jsonl
+server/audit.jsonl.*
+
+# OS and temporary files
+.DS_Store
+*.tmp
+*.bak
+*.backup
+.env
+.env.*

@@ -1,0 +1,15 @@
+{
+  "name": "mcp-router-server",
+  "version": "1.0.0",
+  "description": "Dynamic lazy-spawning MCP Router & Skill Indexer for Antigravity",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test test/unit.test.js test/integration.test.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.25.0",
+    "zod": "^3.25.0"
+  }
+}

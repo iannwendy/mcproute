@@ -1,0 +1,83 @@
+{
+  "version": 1,
+  "autoSync": {
+    "enabled": true,
+    "mcpConfigPath": "~/.gemini/config/mcp_config.json",
+    "pluginsDir": "~/.gemini/config/plugins",
+    "schemaCacheRoot": "~/.gemini/antigravity/mcp"
+  },
+  "defaults": {
+    "idleTimeoutSec": 300,
+    "connectTimeoutMs": 25000,
+    "callTimeoutMs": 90000,
+    "maxCallsPerSession": 300
+  },
+  "skillRoots": [
+    {
+      "label": "plugins",
+      "path": "~/.gemini/config/plugins",
+      "kind": "plugins"
+    },
+    {
+      "label": "agent-library",
+      "path": "~/agent-library/skills",
+      "kind": "skills"
+    },
+    {
+      "label": "shared-agents",
+      "path": "~/.agents/skills",
+      "kind": "skills"
+    }
+  ],
+  "servers": {
+    "chrome-devtools": {
+      "enabled": true,
+      "transport": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "chrome-devtools-mcp@latest"
+      ],
+      "idleTimeoutSec": 300,
+      "seedSchemaDir": "~/.gemini/antigravity/mcp/chrome-devtools",
+      "description": "Chrome DevTools MCP: inspect live Chrome pages, console logs, network requests, performance traces, DOM snapshots, and Lighthouse audits.",
+      "tags": [
+        "chrome",
+        "devtools",
+        "browser",
+        "console",
+        "network",
+        "performance",
+        "trace",
+        "lighthouse",
+        "dom",
+        "debugging"
+      ],
+      "policy": {
+        "readOnly": false,
+        "allowTools": [],
+        "denyTools": [],
+        "maxCallsPerSession": 200
+      }
+    },
+    "figma": {
+      "enabled": false,
+      "transport": "http",
+      "url": "https://mcp.figma.com/mcp",
+      "idleTimeoutSec": 300,
+      "description": "Figma remote MCP server for inspecting Figma files, components, and design tokens. Set enabled=true and configure auth headers via ${ENV_VAR} when needed.",
+      "tags": [
+        "figma",
+        "design",
+        "ui",
+        "components",
+        "tokens"
+      ],
+      "policy": {
+        "readOnly": true,
+        "allowTools": [],
+        "denyTools": []
+      }
+    }
+  }
+}
